@@ -225,8 +225,10 @@ export function defineConfig(config: NeoOrmConfig): NeoOrmConfig {
 /**
  * Load and validate `neoorm.config.ts` from a project directory.
  *
- * Loads `cwd/.env` first (without overwriting existing environment variables)
- * so `process.env.DATABASE_URL` is available when the config module evaluates.
+ * Loads `cwd/.env` first and expands `$NAME` / `${NAME}`, so
+ * `process.env.DATABASE_URL` is a real URL when the config module evaluates.
+ * A different value already in the environment is kept. The raw `.env` line
+ * is expanded even when Bun has already stored it.
  *
  * @param cwd - Project root containing `neoorm.config.ts`.
  */

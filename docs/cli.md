@@ -7,7 +7,7 @@ order: 30
 
 # CLI reference
 
-Commands that read `neoorm.config.ts` load `.env` from the current working directory first. Existing environment variables take precedence.
+Commands that read `neoorm.config.ts` load `.env` from the current working directory first. A different value already in the environment wins. `$NAME` and `${NAME}` in values are expanded, including when that variable is already set to the raw `.env` line.
 
 ## `neoorm init`
 
