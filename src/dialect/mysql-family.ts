@@ -13,6 +13,7 @@ import {
 	parseFkTarget,
 	tableForeignKeyClause,
 } from "./fk.js";
+import { storedGeneratedSql } from "./generated-column.js";
 import { joinPlaceholders, positionalPlaceholder } from "./placeholders.js";
 import { resolveIndexSqlName } from "./postgres.js";
 import { formatIndexKeyList, isSolePrimaryKeyColumn } from "./shared.js";
@@ -284,6 +285,59 @@ function formatDefaultValue(
 		: String(col.defaultValue);
 }
 
+type ColumnAlterClauseOverrides = {
+	nullable?: boolean;
+	/** `null` drops the default. Absent keeps the column's own default. */
+	defaultColumn?: ManifestColumn | null;
+};
+
+/** Primary columns are stored NOT NULL even when `nullable` is set. */
+function columnIsNullable(col: ManifestColumn, override?: boolean): boolean {
+	if (override !== undefined) return override;
+	return col.primary ? false : col.nullable;
+}
+
+function alterDefaultSql(
+	col: ManifestColumn,
+	dialect: Dialect,
+	overrides?: ColumnAlterClauseOverrides,
+): string | null {
+	if (overrides && Object.hasOwn(overrides, "defaultColumn")) {
+		const source = overrides.defaultColumn;
+		if (source === null || source === undefined) return null;
+		return formatDefaultValue(source, dialect);
+	}
+	return formatDefaultValue(col, dialect);
+}
+
+/**
+ * Column definition for CHANGE/MODIFY, which replace every attribute that
+ * is not restated. Indexes and CHECK stay on their own statements.
+ */
+function columnAlterDefinition(
+	col: ManifestColumn,
+	manifest: Manifest | undefined,
+	dialect: Dialect,
+	options: MysqlFamilyDialectOptions,
+	overrides?: ColumnAlterClauseOverrides,
+): string {
+	const parts: string[] = [familyColumnType(col, manifest, options)];
+	if (col.kind !== "serial") {
+		parts.push(
+			columnIsNullable(col, overrides?.nullable) ? "NULL" : "NOT NULL",
+		);
+	}
+	if (col.generatedExpression) {
+		parts.push(storedGeneratedSql(col.generatedExpression));
+	} else {
+		const defaultSql = alterDefaultSql(col, dialect, overrides);
+		if (defaultSql !== null) {
+			parts.push(`DEFAULT ${defaultSql}`);
+		}
+	}
+	return parts.join(" ");
+}
+
 function columnDef(
 	col: ManifestColumn,
 	table: ManifestTable,
@@ -306,16 +360,31 @@ function columnDef(
 		}
 	}
 
-	const defaultSql = formatDefaultValue(col, dialect);
-	if (defaultSql !== null) {
-		parts.push(`DEFAULT ${defaultSql}`);
-	}
-
-	if (col.checkExpression) {
-		parts.push(`CHECK (${col.checkExpression})`);
+	if (col.generatedExpression) {
+		parts.push(storedGeneratedSql(col.generatedExpression));
+	} else {
+		const defaultSql = formatDefaultValue(col, dialect);
+		if (defaultSql !== null) {
+			parts.push(`DEFAULT ${defaultSql}`);
+		}
 	}
 
 	return parts.join(" ");
+}
+
+function checkConstraintName(
+	tableSqlName: string,
+	columnSqlName: string,
+): string {
+	return `${tableSqlName}_${columnSqlName}_check`;
+}
+
+function checkConstraintClause(
+	table: ManifestTable,
+	col: ManifestColumn,
+): string | undefined {
+	if (!col.checkExpression) return undefined;
+	return `CONSTRAINT ${q(checkConstraintName(table.sqlName, col.sqlName))} CHECK (${col.checkExpression})`;
 }
 
 export function createMysqlFamilyDialect(
@@ -333,6 +402,8 @@ export function createMysqlFamilyDialect(
 		emitCreateExtensions: () => [],
 		emitCreateSchema: () => "",
 		emitCreateEnumTypes: () => [],
+		emitAddEnumValue: () => null,
+		emitDropEnumType: () => null,
 		emitCreateTable(table, createOptions = {}) {
 			return emitCreateTable(table, createOptions, dialect, options);
 		},
@@ -388,8 +459,22 @@ export function createMysqlFamilyDialect(
 		jsonAggExpr(expr) {
 			return `JSON_ARRAYAGG(${expr})`;
 		},
+		jsonAggOrderedExpr(expr, orderBy) {
+			// MySQL rejects ORDER BY inside JSON_ARRAYAGG. Callers keep that
+			// engine on jsonAggExpr and force a LIMIT so the derived table
+			// order survives. MariaDB accepts the clause.
+			if (options.name === "mysql") {
+				return `JSON_ARRAYAGG(${expr})`;
+			}
+			return `JSON_ARRAYAGG(${expr} ORDER BY ${orderBy})`;
+		},
 		jsonAggFilterExpr(expr, predicate) {
-			return `JSON_ARRAYAGG(CASE WHEN ${predicate} THEN ${expr} END)`;
+			// JSON_ARRAYAGG has no FILTER. A failed LEFT JOIN still emits one
+			// row, and CASE WHEN … END aggregates that row as a JSON null.
+			// That value is not SQL NULL, so COALESCE cannot replace it.
+			// Skip the aggregate when nothing matched; the caller's COALESCE
+			// then turns the SQL NULL into [].
+			return `CASE WHEN COUNT(CASE WHEN ${predicate} THEN 1 END) = 0 THEN NULL ELSE JSON_ARRAYAGG(CASE WHEN ${predicate} THEN ${expr} END) END`;
 		},
 	};
 	return dialect;
@@ -434,6 +519,11 @@ function emitCreateTable(
 		lines.push(`  PRIMARY KEY (${pkCols})`);
 	}
 
+	for (const col of table.columns) {
+		const checkSql = checkConstraintClause(table, col);
+		if (checkSql) lines.push(`  ${checkSql}`);
+	}
+
 	if (inlineForeignKeys) {
 		for (const col of table.columns) {
 			if (col.kind === "fk" && col.fkTarget) {
@@ -467,7 +557,12 @@ function emitCreateIndex(
 			},
 		);
 	}
-	if (index.using && index.using !== "btree" && index.using !== "hash") {
+	if (
+		index.using &&
+		index.using !== "btree" &&
+		index.using !== "hash" &&
+		index.using !== "fulltext"
+	) {
 		compileError(
 			`${options.unsupportedLabel} does not support ${index.using} indexes`,
 			{
@@ -478,9 +573,14 @@ function emitCreateIndex(
 	const indexName = resolveIndexSqlName(table.sqlName, index);
 	const cols = formatIndexKeyList(index, q, {
 		formatIdent: (sqlName) =>
-			mysqlIndexColumnExpr(table, sqlName, manifest, options),
+			index.using === "fulltext"
+				? q(sqlName)
+				: mysqlIndexColumnExpr(table, sqlName, manifest, options),
 		wrapExpr: (expression) => `(${expression})`,
 	});
+	if (index.using === "fulltext") {
+		return `CREATE FULLTEXT INDEX ${q(indexName)} ON ${tableRef(table)} (${cols});`;
+	}
 	const unique = index.unique ? "UNIQUE " : "";
 	const using =
 		index.using && index.using !== "btree"
@@ -522,33 +622,46 @@ function emitAlterColumn(
 	const tableName = tableRef(table);
 	const colName = q(alter.sqlName);
 
-	if (alter.setType) {
-		const typeSql = familyColumnType(alter.setType, manifest, options);
-		const notNull =
-			alter.setNullable === false ||
-			(alter.setNullable === undefined && !alter.setType.nullable)
-				? " NOT NULL"
-				: "";
+	const rewritesColumn =
+		Boolean(alter.setType) ||
+		alter.setNullable !== undefined ||
+		alter.setGeneratedExpression !== undefined;
+	if (rewritesColumn) {
+		const source =
+			alter.setType ??
+			table.columns.find((column) => column.sqlName === alter.sqlName);
+		const overrides: ColumnAlterClauseOverrides = {};
+		if (alter.setNullable !== undefined) {
+			overrides.nullable = alter.setNullable;
+		}
+		if (alter.setDefault !== undefined) {
+			overrides.defaultColumn = alter.setDefault;
+		}
+		const definition = source
+			? columnAlterDefinition(
+					source,
+					manifest,
+					dialect,
+					options,
+					overrides,
+				)
+			: alter.setNullable === false
+				? "TEXT NOT NULL"
+				: "TEXT NULL";
 		stmts.push(
-			`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${typeSql}${notNull};`,
-		);
-	} else if (alter.setNullable !== undefined) {
-		const existing = table.columns.find((c) => c.sqlName === alter.sqlName);
-		const typeSql = existing
-			? familyColumnType(existing, manifest, options)
-			: "TEXT";
-		stmts.push(
-			alter.setNullable
-				? `ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${typeSql} NULL;`
-				: `ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${typeSql} NOT NULL;`,
+			`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${definition};`,
 		);
 	}
 
 	if (alter.setDefault !== undefined) {
 		if (alter.setDefault === null) {
-			stmts.push(
-				`ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP DEFAULT;`,
-			);
+			// MODIFY already restates the column without DEFAULT, which
+			// clears it. A following DROP DEFAULT is redundant.
+			if (!rewritesColumn) {
+				stmts.push(
+					`ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP DEFAULT;`,
+				);
+			}
 		} else {
 			const defaultSql = formatDefaultValue(alter.setDefault, dialect);
 			if (defaultSql !== null) {
@@ -579,14 +692,19 @@ function emitAlterColumn(
 	}
 
 	if (alter.setCheckExpression !== undefined) {
-		const constraintName = `${table.sqlName}_${alter.sqlName}_check`;
-		const dropKind =
-			options.dropCheckKind === "check"
-				? "DROP CHECK"
-				: "DROP CONSTRAINT";
-		stmts.push(
-			`ALTER TABLE ${tableName} ${dropKind} ${q(constraintName)};`,
+		const constraintName = checkConstraintName(
+			table.sqlName,
+			alter.sqlName,
 		);
+		if (alter.dropCheck) {
+			const dropKind =
+				options.dropCheckKind === "check"
+					? "DROP CHECK"
+					: "DROP CONSTRAINT";
+			stmts.push(
+				`ALTER TABLE ${tableName} ${dropKind} ${q(constraintName)};`,
+			);
+		}
 		if (alter.setCheckExpression !== null) {
 			stmts.push(
 				`ALTER TABLE ${tableName} ADD CONSTRAINT ${q(constraintName)} CHECK (${alter.setCheckExpression});`,
@@ -605,6 +723,20 @@ function emitAlterTable(
 ): string[] {
 	const stmts: string[] = [];
 	const manifest = diff.manifest;
+
+	if (diff.renameFromSqlName) {
+		stmts.push(
+			`ALTER TABLE ${q(diff.renameFromSqlName)} RENAME TO ${q(table.sqlName)};`,
+		);
+	}
+
+	if (diff.renameIndexes) {
+		for (const rename of diff.renameIndexes) {
+			stmts.push(
+				`ALTER TABLE ${q(table.sqlName)} RENAME INDEX ${q(rename.from)} TO ${q(rename.to)};`,
+			);
+		}
+	}
 
 	if (diff.fkChanges) {
 		for (const change of diff.fkChanges) {
@@ -635,11 +767,11 @@ function emitAlterTable(
 	if (diff.renameColumns) {
 		for (const { from, to } of diff.renameColumns) {
 			const nextCol = table.columns.find((c) => c.sqlName === to);
-			const typeSql = nextCol
-				? familyColumnType(nextCol, manifest, options)
-				: "TEXT";
+			const definition = nextCol
+				? columnAlterDefinition(nextCol, manifest, dialect, options)
+				: "TEXT NULL";
 			stmts.push(
-				`ALTER TABLE ${tableRef(table)} CHANGE COLUMN ${q(from)} ${q(to)} ${typeSql};`,
+				`ALTER TABLE ${tableRef(table)} CHANGE COLUMN ${q(from)} ${q(to)} ${definition};`,
 			);
 		}
 	}
@@ -649,6 +781,10 @@ function emitAlterTable(
 			stmts.push(
 				`ALTER TABLE ${tableRef(table)} ADD COLUMN ${columnDef(col, table, manifest, dialect, options)};`,
 			);
+			const checkSql = checkConstraintClause(table, col);
+			if (checkSql) {
+				stmts.push(`ALTER TABLE ${tableRef(table)} ADD ${checkSql};`);
+			}
 		}
 	}
 

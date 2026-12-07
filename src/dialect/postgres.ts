@@ -1,6 +1,7 @@
 import { getColumnTypeOrThrow } from "../plugins/registry.js";
+import { compileError } from "../runtime/compile-error.js";
 import { schemaError } from "../runtime/error-builders.js";
-import { SchemaErrorCode } from "../runtime/error-codes.js";
+import { QueryErrorCode, SchemaErrorCode } from "../runtime/error-codes.js";
 import {
 	columnFkClause,
 	emitFkChangeAdd,
@@ -8,6 +9,7 @@ import {
 	parseFkTarget,
 	tableForeignKeyClause,
 } from "./fk.js";
+import { storedGeneratedSql } from "./generated-column.js";
 import { numberedPlaceholder } from "./placeholders.js";
 import {
 	formatIndexKeyList,
@@ -203,12 +205,30 @@ export function pgStorageSqlType(
 	}
 }
 
+function columnTypeSql(
+	col: ManifestColumn,
+	table: ManifestTable,
+	manifest?: Manifest,
+): string {
+	const native = col.typeOptions?.nativeTypeName;
+	if (
+		(col.kind === "enum" || col.kind === "enumArray") &&
+		typeof native === "string" &&
+		table.schemaName &&
+		table.schemaName !== DEFAULT_PG_SCHEMA
+	) {
+		const qualified = quoteQualifiedIdentifier(table.schemaName, native);
+		return col.kind === "enumArray" ? `${qualified}[]` : qualified;
+	}
+	return columnType(col, manifest);
+}
+
 function columnDef(
 	col: ManifestColumn,
 	table: ManifestTable,
 	manifest?: Manifest,
 ): string {
-	const parts = [q(col.sqlName), columnType(col, manifest)];
+	const parts = [q(col.sqlName), columnTypeSql(col, table, manifest)];
 
 	if (isSolePrimaryKeyColumn(col, table)) {
 		parts.push("PRIMARY KEY");
@@ -217,9 +237,13 @@ function columnDef(
 		if (col.unique) parts.push("UNIQUE");
 	}
 
-	const defaultSql = formatDefaultValue(col);
-	if (defaultSql !== null) {
-		parts.push(`DEFAULT ${defaultSql}`);
+	if (col.generatedExpression) {
+		parts.push(storedGeneratedSql(col.generatedExpression));
+	} else {
+		const defaultSql = formatDefaultValue(col);
+		if (defaultSql !== null) {
+			parts.push(`DEFAULT ${defaultSql}`);
+		}
 	}
 
 	if (col.checkExpression) {
@@ -375,15 +399,38 @@ function emitCreateExtensions(extensions: readonly string[]): string[] {
 	return extensions.map((ext) => `CREATE EXTENSION IF NOT EXISTS ${q(ext)};`);
 }
 
+function enumLiteral(value: string): string {
+	return `'${value.replace(/'/g, "''")}'`;
+}
+
+function qualifyPgName(schemaName: string | undefined, name: string): string {
+	if (!schemaName || schemaName === DEFAULT_PG_SCHEMA) return q(name);
+	return quoteQualifiedIdentifier(schemaName, name);
+}
+
 export function emitCreateEnumTypes(
 	enumTypes: Record<string, { values: readonly string[] }>,
+	schemaName?: string,
 ): string[] {
 	return Object.entries(enumTypes).map(([name, definition]) => {
-		const quotedValues = definition.values
-			.map((value) => `'${value.replace(/'/g, "''")}'`)
-			.join(", ");
-		return `CREATE TYPE ${q(name)} AS ENUM (${quotedValues});`;
+		const quotedValues = definition.values.map(enumLiteral).join(", ");
+		return `CREATE TYPE ${qualifyPgName(schemaName, name)} AS ENUM (${quotedValues});`;
 	});
+}
+
+export function emitAddEnumValue(
+	typeName: string,
+	value: string,
+	schemaName?: string,
+): string {
+	return `ALTER TYPE ${qualifyPgName(schemaName, typeName)} ADD VALUE ${enumLiteral(value)};`;
+}
+
+export function emitDropEnumType(
+	typeName: string,
+	schemaName?: string,
+): string {
+	return `DROP TYPE ${qualifyPgName(schemaName, typeName)};`;
 }
 
 export function emitCreateSchema(schema: string | undefined): string {
@@ -433,6 +480,11 @@ function emitDropTable(table: ManifestTable): string {
 }
 
 function emitCreateIndex(table: ManifestTable, index: ManifestIndex): string {
+	if (index.using === "fulltext") {
+		compileError("PostgreSQL does not support fulltext indexes", {
+			code: QueryErrorCode.unsupported_operation,
+		});
+	}
 	const indexName = resolveIndexSqlName(table.sqlName, index);
 	const cols = formatIndexKeyList(index, q);
 	const unique = index.unique ? "UNIQUE " : "";
@@ -442,8 +494,12 @@ function emitCreateIndex(table: ManifestTable, index: ManifestIndex): string {
 	return `CREATE ${unique}INDEX ${q(indexName)} ON ${tableRef(table)}${using} (${cols})${withClause}${where};`;
 }
 
-function emitDropIndex(indexName: string, _tableSqlName?: string): string {
-	return `DROP INDEX IF EXISTS ${q(indexName)};`;
+function emitDropIndex(
+	indexName: string,
+	_tableSqlName?: string,
+	schemaName?: string,
+): string {
+	return `DROP INDEX IF EXISTS ${qualifyPgName(schemaName, indexName)};`;
 }
 
 function emitDropConstraint(
@@ -483,6 +539,11 @@ function emitAddTableForeignKey(
 	return `ALTER TABLE ${tableRef(table)} ADD CONSTRAINT ${q(fk.name)} ${tableForeignKeyClause(q, fk, sameSchemaRef(table, fk.targetTable))};`;
 }
 
+function indexReferencesColumn(index: ManifestIndex, sqlName: string): boolean {
+	if (index.columns.includes(sqlName)) return true;
+	return index.keys?.some((key) => key.sqlName === sqlName) ?? false;
+}
+
 function emitAlterColumn(
 	table: ManifestTable,
 	alter: ColumnAlter,
@@ -492,8 +553,32 @@ function emitAlterColumn(
 	const tableName = tableRef(table);
 	const colName = q(alter.sqlName);
 
+	if (typeof alter.setGeneratedExpression === "string") {
+		const col = table.columns.find(
+			(column) => column.sqlName === alter.sqlName,
+		);
+		if (!col) {
+			return stmts;
+		}
+		const replaced = [
+			`ALTER TABLE ${tableName} DROP COLUMN ${colName};`,
+			`ALTER TABLE ${tableName} ADD COLUMN ${columnDef(col, table, manifest)};`,
+		];
+		for (const index of table.indexes) {
+			if (!indexReferencesColumn(index, alter.sqlName)) continue;
+			replaced.push(emitCreateIndex(table, index));
+		}
+		return replaced;
+	}
+
+	if (alter.setGeneratedExpression === null) {
+		stmts.push(
+			`ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP EXPRESSION;`,
+		);
+	}
+
 	if (alter.setType) {
-		const typeSql = columnType(alter.setType, manifest);
+		const typeSql = columnTypeSql(alter.setType, table, manifest);
 		const using =
 			alter.fromSqlType !== undefined
 				? typeCastUsing(alter.sqlName, alter.fromSqlType, typeSql)
@@ -560,6 +645,27 @@ function emitAlterTable(table: ManifestTable, diff: TableDiff): string[] {
 	const stmts: string[] = [];
 	const manifest = diff.manifest;
 
+	if (diff.moveFromSchema) {
+		const currentName = diff.renameFromSqlName ?? table.sqlName;
+		stmts.push(
+			`ALTER TABLE ${quoteQualifiedIdentifier(diff.moveFromSchema, currentName)} SET SCHEMA ${q(resolvePgSchemaName(table.schemaName))};`,
+		);
+	}
+
+	if (diff.renameFromSqlName) {
+		stmts.push(
+			`ALTER TABLE ${tableRef({ ...table, sqlName: diff.renameFromSqlName })} RENAME TO ${q(table.sqlName)};`,
+		);
+	}
+
+	if (diff.renameIndexes) {
+		for (const rename of diff.renameIndexes) {
+			stmts.push(
+				`ALTER INDEX ${sameSchemaRef(table, rename.from)} RENAME TO ${q(rename.to)};`,
+			);
+		}
+	}
+
 	if (diff.fkChanges) {
 		for (const change of diff.fkChanges) {
 			if (change.drop) {
@@ -570,7 +676,9 @@ function emitAlterTable(table: ManifestTable, diff: TableDiff): string[] {
 
 	if (diff.dropIndexes) {
 		for (const indexName of diff.dropIndexes) {
-			stmts.push(emitDropIndex(indexName));
+			stmts.push(
+				emitDropIndex(indexName, table.sqlName, table.schemaName),
+			);
 		}
 	}
 
@@ -637,6 +745,8 @@ export const postgresDialect: Dialect = {
 	emitCreateExtensions,
 	emitCreateSchema,
 	emitCreateEnumTypes,
+	emitAddEnumValue,
+	emitDropEnumType,
 	emitCreateTable,
 	emitDropTable,
 	emitCreateIndex,
@@ -671,6 +781,9 @@ export const postgresDialect: Dialect = {
 	},
 	jsonAggExpr(expr) {
 		return `json_agg(${expr})`;
+	},
+	jsonAggOrderedExpr(expr, orderBy) {
+		return `json_agg(${expr} ORDER BY ${orderBy})`;
 	},
 	jsonAggFilterExpr(expr, predicate) {
 		return `json_agg(${expr}) FILTER (WHERE ${predicate})`;

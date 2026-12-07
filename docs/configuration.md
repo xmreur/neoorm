@@ -1,3 +1,10 @@
+---
+title: Configuration
+description: Configure the schema path, output directory, and datasource.
+group: start
+order: 20
+---
+
 # Configuration
 
 The `neoorm.config.ts` file configures schema location, output directory, and datasource.
@@ -18,7 +25,7 @@ export default defineConfig({
 });
 ```
 
-CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. A value already in the environment wins when it is different from the `.env` line. The URL stored on the manifest / `snapshot.json` is only the fallback when `DATABASE_URL` is unset.
+CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. A value already in the environment wins when it is different from the `.env` line. Postgres, MySQL, and MariaDB require `connectionString` or `DATABASE_URL` (`MYSQL_URL` / `MARIADB_URL` for those engines). The connection URL is not written to `snapshot.json` or generated `manifest.ts`. SQLite may persist a plain file path or `:memory:` as `sqlitePath`.
 
 `$NAME` and `${NAME}` expand, including names defined later in the file and references whose values are themselves references. `${NAME:-default}` uses `default` only when `NAME` is unset; an empty value stays empty. `\$` is a literal `$`. Unset names become an empty string. A cycle is left as `${NAME}`. Bun loads `.env` on its own and will not replace a variable that is already set, so a `DATABASE_URL` that is still `postgresql://${POSTGRES_USER}:@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}` (or only partly expanded, with `${...}` left in the host) stays invalid and `pg` throws `Invalid URL`. NeoOrm expands that line itself. A `$` that should stay in the value (for example inside a password) has to be written `\$`.
 
@@ -53,7 +60,7 @@ datasource: {
 },
 ```
 
-`datasource.schema` is PostgreSQL-only (ignored on SQLite, MySQL, and MariaDB). `datasource.enum: "native"` is PostgreSQL `CREATE TYPE` or MySQL/MariaDB column `ENUM`. See [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md).
+`datasource.schema` is PostgreSQL-only (ignored on SQLite, MySQL, and MariaDB). A non-public schema is created if needed, and index and enum DDL is schema-qualified (`DROP INDEX IF EXISTS "app"."posts_title_idx"`, `CREATE TYPE "app"."posts_status"`). Changing the schema moves each table with `ALTER TABLE … SET SCHEMA` and moves existing enum types the same way. `datasource.enum: "native"` is PostgreSQL `CREATE TYPE` or MySQL/MariaDB column `ENUM`. See [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md).
 
 ### Enum modes
 

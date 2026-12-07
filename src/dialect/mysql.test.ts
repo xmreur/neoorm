@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { diffManifest } from "../codegen/diff-manifest.js";
 import { schemaToManifest } from "../codegen/schema-to-manifest.js";
 import {
 	buildFindByIdQuery,
@@ -10,6 +11,7 @@ import {
 	buildUpsertQuery,
 } from "../runtime/query/compile-write.js";
 import {
+	bigint,
 	bool,
 	defineSchema,
 	expr,
@@ -20,10 +22,12 @@ import {
 	serial,
 	table,
 	text,
+	timestamp,
 	timestamps,
 	unique,
 	uuid,
 } from "../schema/index.js";
+import { mariadbDialect } from "./mariadb.js";
 import { mysqlColumnType, mysqlDialect } from "./mysql.js";
 import { MYSQL_IN_PLACEHOLDER_LIMIT } from "./mysql-family.js";
 import type { ManifestColumn } from "./types.js";
@@ -429,5 +433,283 @@ describe("mysql dialect", () => {
 		);
 		expect(having.sql).toContain("COUNT(*) IN (?, ?)");
 		expect(having.params).toEqual([1, 2]);
+	});
+
+	it("keeps nullability, defaults, and AUTO_INCREMENT on CHANGE COLUMN", () => {
+		const prev = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					name: text().notNull().default("anon"),
+					nick: text().default("anon"),
+					email: text().notNull().unique(),
+					createdAt: timestamp()
+						.notNull()
+						.defaultNow()
+						.map("created_at"),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary().map("user_id"),
+					name: text().notNull().default("anon").map("full_name"),
+					nick: text().default("anon").map("nickname"),
+					email: text().notNull().unique().map("email_address"),
+					createdAt: timestamp()
+						.notNull()
+						.defaultNow()
+						.map("opened_at"),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+
+		const { sql } = diffManifest(prev, next, mysqlDialect);
+		expect(sql).toContain(
+			"ALTER TABLE `users` CHANGE COLUMN `id` `user_id` INT NOT NULL AUTO_INCREMENT;",
+		);
+		expect(sql).toContain(
+			"ALTER TABLE `users` CHANGE COLUMN `name` `full_name` TEXT NOT NULL DEFAULT 'anon';",
+		);
+		expect(sql).toContain(
+			"ALTER TABLE `users` CHANGE COLUMN `nick` `nickname` TEXT NULL DEFAULT 'anon';",
+		);
+		expect(sql).toContain(
+			"ALTER TABLE `users` CHANGE COLUMN `email` `email_address` VARCHAR(191) NOT NULL;",
+		);
+		expect(sql).toContain(
+			"ALTER TABLE `users` CHANGE COLUMN `created_at` `opened_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6);",
+		);
+		for (const statement of sql) {
+			if (
+				statement.includes("CHANGE COLUMN") ||
+				statement.includes("MODIFY COLUMN")
+			) {
+				expect(statement).not.toContain("PRIMARY KEY");
+				expect(statement).not.toContain("UNIQUE");
+			}
+		}
+	});
+
+	it("keeps NOT NULL and the default when only the length changes", () => {
+		const prev = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					name: text().notNull().default("anon").maxLength(20),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					name: text().notNull().default("anon").maxLength(40),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+
+		const { sql } = diffManifest(prev, next, mysqlDialect);
+		expect(sql).toContain(
+			"ALTER TABLE `users` MODIFY COLUMN `name` VARCHAR(40) NOT NULL DEFAULT 'anon';",
+		);
+	});
+
+	it("keeps the default when only nullability changes", () => {
+		const prev = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					name: text().notNull().default("anon"),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					name: text().default("anon"),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+
+		const { sql } = diffManifest(prev, next, mysqlDialect);
+		expect(sql).toContain(
+			"ALTER TABLE `users` MODIFY COLUMN `name` TEXT NULL DEFAULT 'anon';",
+		);
+	});
+
+	it("changes a default with ALTER COLUMN and does not MODIFY the column", () => {
+		const withDefault = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					score: int().notNull().default(0),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const nextDefault = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					score: int().notNull().default(1),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const dropped = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					score: int().notNull(),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+
+		const setDefault = diffManifest(withDefault, nextDefault, mysqlDialect);
+		expect(setDefault.sql).toContain(
+			"ALTER TABLE `users` ALTER COLUMN `score` SET DEFAULT 1;",
+		);
+		expect(
+			setDefault.sql.some((statement) => statement.includes("MODIFY")),
+		).toBe(false);
+
+		const dropDefault = diffManifest(withDefault, dropped, mysqlDialect);
+		expect(dropDefault.sql).toContain(
+			"ALTER TABLE `users` ALTER COLUMN `score` DROP DEFAULT;",
+		);
+		expect(
+			dropDefault.sql.some((statement) => statement.includes("MODIFY")),
+		).toBe(false);
+	});
+
+	it("does not DROP DEFAULT after MODIFY already omitted it", () => {
+		const withDefault = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					score: int().notNull().default(0),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: serial().primary(),
+					score: bigint().notNull(),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+
+		const { sql } = diffManifest(withDefault, next, mysqlDialect);
+		expect(sql).toContain(
+			"ALTER TABLE `users` MODIFY COLUMN `score` BIGINT NOT NULL;",
+		);
+		expect(
+			sql.some((statement) => statement.includes("DROP DEFAULT")),
+		).toBe(false);
+	});
+});
+
+describe("mysql family check constraints", () => {
+	function manifests(provider: "mysql" | "mariadb") {
+		const plain = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: serial().primary(),
+					price: int().notNull(),
+				}),
+			}),
+			undefined,
+			{ provider },
+		);
+		const loose = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: serial().primary(),
+					price: int().notNull().min(0),
+				}),
+			}),
+			undefined,
+			{ provider },
+		);
+		const strict = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: serial().primary(),
+					price: int().notNull().min(1),
+				}),
+			}),
+			undefined,
+			{ provider },
+		);
+		return { plain, loose, strict };
+	}
+
+	it.each([
+		{ dialect: mysqlDialect, drop: "DROP CHECK" },
+		{ dialect: mariadbDialect, drop: "DROP CONSTRAINT" },
+	])("names checks on create and skips a drop when $dialect.name had no check", ({
+		dialect,
+		drop,
+	}) => {
+		const provider = dialect.name === "mariadb" ? "mariadb" : "mysql";
+		const { plain, loose, strict } = manifests(provider);
+		const items = loose.tables.items;
+		if (!items) throw new Error("expected items table");
+
+		const createSql = dialect.emitCreateTable(items, { manifest: loose });
+		expect(createSql).toContain(
+			"CONSTRAINT `items_price_check` CHECK (`price` >= 0)",
+		);
+		expect(createSql).not.toMatch(/`price` INT NOT NULL CHECK/);
+
+		const added = diffManifest(plain, loose, dialect);
+		expect(added.sql.some((statement) => statement.includes(drop))).toBe(
+			false,
+		);
+		expect(added.sql).toContain(
+			"ALTER TABLE `items` ADD CONSTRAINT `items_price_check` CHECK (`price` >= 0);",
+		);
+
+		const changed = diffManifest(loose, strict, dialect);
+		expect(changed.sql).toContain(
+			`ALTER TABLE \`items\` ${drop} \`items_price_check\`;`,
+		);
+		expect(changed.sql).toContain(
+			"ALTER TABLE `items` ADD CONSTRAINT `items_price_check` CHECK (`price` >= 1);",
+		);
+
+		const removed = diffManifest(loose, plain, dialect);
+		expect(removed.sql).toContain(
+			`ALTER TABLE \`items\` ${drop} \`items_price_check\`;`,
+		);
+		expect(
+			removed.sql.some((statement) =>
+				statement.includes("ADD CONSTRAINT"),
+			),
+		).toBe(false);
 	});
 });

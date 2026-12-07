@@ -5,6 +5,7 @@ import { mariadbDialect } from "../src/dialect/mariadb.js";
 import { mysqlDialect } from "../src/dialect/mysql.js";
 import { postgresDialect } from "../src/dialect/postgres.js";
 import { sqliteDialect } from "../src/dialect/sqlite.js";
+import type { Executor } from "../src/runtime/executor.js";
 import {
 	compileOrderBy,
 	compileWhere,
@@ -12,6 +13,8 @@ import {
 	getCachedWhereClause,
 	orderByShapeKey,
 } from "../src/runtime/query/compile.js";
+import type { QueryRuntime } from "../src/runtime/query/execute.js";
+import { findFirst, findMany } from "../src/runtime/query/find.js";
 import { buildManifestIndex } from "../src/runtime/query/table-index.js";
 import { defineSchema, id, table, tsvector } from "../src/schema/index.js";
 import { manifestTable } from "./helpers/manifest.js";
@@ -348,6 +351,17 @@ describe("where compilation", () => {
 		expect(sql).toContain("LIKE");
 		expect(sql).toContain("@@ plainto_tsquery");
 		expect(params).toEqual(["%ORM%", "tutorial"]);
+	});
+
+	it("rejects searchTs on columns that are not text, citext, or tsvector", () => {
+		expect(() =>
+			compileWhere(
+				manifest,
+				posts,
+				{ status: { searchTs: "draft" } },
+				postgresDialect,
+			),
+		).toThrow(/unsupported where operator "searchTs"/);
 	});
 
 	it("throws for searchTs on sqlite", () => {
@@ -754,7 +768,29 @@ describe("where compilation", () => {
 		expect(params).toEqual([{ featured: true }]);
 	});
 
-	it("rejects a to-many relation filter without some/every/none", () => {
+	it("joins an inverse one-to-one on the child's foreign key", () => {
+		const profiles = manifestTable(manifest, "profiles");
+		const inverse = compileWhere(
+			manifest,
+			users,
+			{ profile: { bio: "hello" } },
+			postgresDialect,
+		);
+		expect(inverse.sql).toContain('"_rel"."user_id" = "users"."id"');
+		expect(inverse.sql).toContain('"_rel"."bio" = $1');
+		expect(inverse.sql).not.toContain('"users"."user_id"');
+
+		const owned = compileWhere(
+			manifest,
+			profiles,
+			{ user: { email: "a@b.c" } },
+			postgresDialect,
+		);
+		expect(owned.sql).toContain('"_rel"."id" = "profiles"."user_id"');
+		expect(owned.sql).toContain('"_rel"."email" = $1');
+	});
+
+	it("rejects a to-many relation filter without some/every/none/_count", () => {
 		expect(() =>
 			compileWhere(
 				manifest,
@@ -762,7 +798,145 @@ describe("where compilation", () => {
 				{ posts: { published: true } },
 				postgresDialect,
 			),
-		).toThrow(/requires exactly one of some, every, or none/);
+		).toThrow(/requires exactly one of some, every, none, or _count/);
+	});
+
+	it("compiles a filtered relation count as a correlated COUNT subquery", () => {
+		const { sql, params } = compileWhere(
+			manifest,
+			users,
+			{ posts: { _count: { gte: 5, where: { published: true } } } },
+			postgresDialect,
+		);
+		expect(sql).toBe(
+			'WHERE (SELECT COUNT(*) FROM "posts" AS "_rel" WHERE "_rel"."author_id" = "users"."id" AND "_rel"."published" = $1) >= $2',
+		);
+		expect(params).toEqual([true, 5]);
+	});
+
+	it("counts every related row when _count.where is omitted", () => {
+		const { sql, params } = compileWhere(
+			manifest,
+			users,
+			{ posts: { _count: { equals: 0 } } },
+			postgresDialect,
+		);
+		expect(sql).toBe(
+			'WHERE (SELECT COUNT(*) FROM "posts" AS "_rel" WHERE "_rel"."author_id" = "users"."id") = $1',
+		);
+		expect(params).toEqual([0]);
+	});
+
+	it("ANDs multiple relation count comparisons", () => {
+		const { sql, params } = compileWhere(
+			manifest,
+			users,
+			{ posts: { _count: { gte: 5, lte: 10 } } },
+			postgresDialect,
+		);
+		expect(sql).toContain(") >= $1");
+		expect(sql).toContain(") <= $2");
+		expect(params).toEqual([5, 10]);
+	});
+
+	it("quotes a relation count filter for MySQL", () => {
+		const { sql, params } = compileWhere(
+			manifest,
+			users,
+			{ posts: { _count: { gte: 5, where: { published: true } } } },
+			mysqlDialect,
+		);
+		expect(sql).toBe(
+			"WHERE (SELECT COUNT(*) FROM `posts` AS `_rel` WHERE `_rel`.`author_id` = `users`.`id` AND `_rel`.`published` = ?) >= ?",
+		);
+		expect(params).toEqual([1, 5]);
+	});
+
+	it("counts many-to-many links through the junction table", () => {
+		const { sql, params } = compileWhere(
+			manifest,
+			posts,
+			{ tags: { _count: { gte: 2, where: { slug: "orm" } } } },
+			postgresDialect,
+		);
+		expect(sql).toContain("SELECT COUNT(*)");
+		expect(sql).toContain('"posts_tags"');
+		expect(sql).toContain('"tags"');
+		expect(sql).toContain('"_jt"."post_id" = "posts"."id"');
+		expect(sql).toContain('"_rel"."slug" = $1');
+		expect(sql).toContain(">= $2");
+		expect(params).toEqual(["orm", 2]);
+	});
+
+	it("does not reuse a count filter shell for a different comparison", () => {
+		const gte = getCachedWhereClause(
+			manifest,
+			users,
+			{ posts: { _count: { gte: 5 } } },
+			postgresDialect,
+			1,
+			tableIndex,
+		);
+		const gt = getCachedWhereClause(
+			manifest,
+			users,
+			{ posts: { _count: { gt: 5 } } },
+			postgresDialect,
+			1,
+			tableIndex,
+		);
+		const nine = getCachedWhereClause(
+			manifest,
+			users,
+			{ posts: { _count: { gte: 9 } } },
+			postgresDialect,
+			1,
+			tableIndex,
+		);
+		expect(gte.sql).toContain(">=");
+		expect(gt.sql).toContain(" > ");
+		expect(gt.sql).not.toContain(">=");
+		expect(nine.sql).toBe(gte.sql);
+		expect(nine.params).toEqual([9]);
+		expect(gte.params).toEqual([5]);
+	});
+
+	it("rejects a relation count mixed with some", () => {
+		expect(() =>
+			compileWhere(
+				manifest,
+				users,
+				{
+					posts: {
+						_count: { gte: 5 },
+						some: { published: true },
+					},
+				},
+				postgresDialect,
+			),
+		).toThrow(/requires exactly one of some, every, none, or _count/);
+	});
+
+	it("rejects a relation count that only has where", () => {
+		expect(() =>
+			compileWhere(
+				manifest,
+				users,
+				{ posts: { _count: { where: { published: true } } } },
+				postgresDialect,
+			),
+		).toThrow(/requires at least one of equals, gt, gte, lt, or lte/);
+	});
+
+	it("rejects a non-numeric relation count", () => {
+		expect(() =>
+			compileWhere(
+				manifest,
+				users,
+				{ posts: { _count: { gte: "5" } } },
+				postgresDialect,
+			),
+		).toThrow(/must be a finite number/);
 	});
 
 	it("compiles some as EXISTS of matching related rows", () => {
@@ -882,5 +1056,85 @@ describe("orderBy compilation", () => {
 				tableIndex,
 			),
 		).toThrow(/Unknown column "emial" in orderBy/);
+	});
+
+	it("places nullable order keys like paginate", () => {
+		expect(
+			compileOrderBy(
+				users,
+				{ name: "asc" },
+				undefined,
+				tableIndex,
+				postgresDialect,
+			),
+		).toBe('ORDER BY "name" ASC NULLS LAST');
+		expect(
+			compileOrderBy(
+				users,
+				{ name: "desc" },
+				undefined,
+				tableIndex,
+				sqliteDialect,
+			),
+		).toBe('ORDER BY "name" DESC NULLS FIRST');
+		expect(
+			compileOrderBy(
+				users,
+				{ name: "asc" },
+				undefined,
+				tableIndex,
+				mysqlDialect,
+			),
+		).toBe("ORDER BY (`name` IS NULL) ASC, `name` ASC");
+		expect(
+			compileOrderBy(
+				users,
+				{ name: "desc" },
+				undefined,
+				tableIndex,
+				mariadbDialect,
+			),
+		).toBe("ORDER BY (`name` IS NULL) DESC, `name` DESC");
+		expect(
+			compileOrderBy(
+				users,
+				{ email: "asc" },
+				undefined,
+				tableIndex,
+				sqliteDialect,
+			),
+		).toBe('ORDER BY "email" ASC');
+	});
+});
+
+describe("findMany null order", () => {
+	const manifest = blogManifest();
+
+	function recordingExecutor(): Executor & { sql: string[] } {
+		const sql: string[] = [];
+		return {
+			sql,
+			inTransaction: false,
+			query: async <T = Record<string, unknown>>(text: string) => {
+				sql.push(text);
+				return [] as T[];
+			},
+			queryOne: async () => null,
+			execute: async () => ({ rows: [], rowCount: 0 }),
+			transaction: async (fn) => fn(recordingExecutor()),
+		};
+	}
+
+	it("sends the paginate null placement from findMany and findFirst", async () => {
+		const runtime: QueryRuntime = { manifest, dialect: sqliteDialect };
+		const executor = recordingExecutor();
+		await findMany(executor, runtime, "users", {
+			orderBy: { name: "asc" },
+		});
+		await findFirst(executor, runtime, "users", {
+			orderBy: { name: "desc" },
+		});
+		expect(executor.sql[0]).toContain('"name" ASC NULLS LAST');
+		expect(executor.sql[1]).toContain('"name" DESC NULLS FIRST');
 	});
 });

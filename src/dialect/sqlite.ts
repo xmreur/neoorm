@@ -11,6 +11,7 @@ import {
 	parseFkTarget,
 	tableForeignKeyClause,
 } from "./fk.js";
+import { storedGeneratedSql } from "./generated-column.js";
 import { numberedPlaceholder } from "./placeholders.js";
 import { resolveIndexSqlName } from "./postgres.js";
 import {
@@ -143,9 +144,13 @@ function columnDef(
 		if (col.unique) parts.push("UNIQUE");
 	}
 
-	const defaultSql = formatDefaultValue(col, dialect);
-	if (defaultSql !== null) {
-		parts.push(`DEFAULT ${defaultSql}`);
+	if (col.generatedExpression) {
+		parts.push(storedGeneratedSql(col.generatedExpression));
+	} else {
+		const defaultSql = formatDefaultValue(col, dialect);
+		if (defaultSql !== null) {
+			parts.push(`DEFAULT ${defaultSql}`);
+		}
 	}
 
 	if (col.checkExpression) {
@@ -244,6 +249,7 @@ function rebuildColumnCopyNames(diff: TableDiff): Array<{
 	const copyCols: Array<{ newName: string; oldName: string }> = [];
 	for (const col of diff.table.columns) {
 		if (addCols.has(col.sqlName)) continue;
+		if (col.generatedExpression) continue;
 		copyCols.push({
 			newName: col.sqlName,
 			oldName: renames.get(col.sqlName) ?? col.sqlName,
@@ -266,16 +272,19 @@ function emitRebuildSql(table: ManifestTable, diff: TableDiff): string[] {
 		),
 	);
 
+	const source = diff.renameFromSqlName
+		? { ...table, sqlName: diff.renameFromSqlName }
+		: table;
 	const copyCols = rebuildColumnCopyNames(diff);
 	if (copyCols.length > 0) {
 		const insertCols = copyCols.map((col) => q(col.newName)).join(", ");
 		const selectCols = copyCols.map((col) => q(col.oldName)).join(", ");
 		stmts.push(
-			`INSERT INTO ${q(newTableName)} (${insertCols}) SELECT ${selectCols} FROM ${tableRef(table)};`,
+			`INSERT INTO ${q(newTableName)} (${insertCols}) SELECT ${selectCols} FROM ${tableRef(source)};`,
 		);
 	}
 
-	stmts.push(`DROP TABLE ${tableRef(table)};`);
+	stmts.push(`DROP TABLE ${tableRef(source)};`);
 	stmts.push(`ALTER TABLE ${q(newTableName)} RENAME TO ${q(table.sqlName)};`);
 
 	for (const index of table.indexes) {
@@ -298,6 +307,19 @@ function emitAlterTable(table: ManifestTable, diff: TableDiff): string[] {
 	}
 
 	const stmts: string[] = [];
+
+	if (diff.renameFromSqlName) {
+		stmts.push(
+			`ALTER TABLE ${tableRef({ ...table, sqlName: diff.renameFromSqlName })} RENAME TO ${q(table.sqlName)};`,
+		);
+	}
+
+	if (diff.renameIndexes) {
+		for (const rename of diff.renameIndexes) {
+			stmts.push(emitDropIndex(rename.from));
+			stmts.push(emitCreateIndex(table, rename.index));
+		}
+	}
 
 	if (diff.dropColumns) {
 		for (const col of diff.dropColumns) {
@@ -377,6 +399,8 @@ export const sqliteDialect: Dialect = {
 	emitCreateExtensions: () => [],
 	emitCreateSchema: () => "",
 	emitCreateEnumTypes: () => [],
+	emitAddEnumValue: () => null,
+	emitDropEnumType: () => null,
 	emitCreateTable,
 	emitDropTable,
 	emitCreateIndex,
@@ -418,6 +442,9 @@ export const sqliteDialect: Dialect = {
 	},
 	jsonAggExpr(expr) {
 		return `json_group_array(json(${expr}))`;
+	},
+	jsonAggOrderedExpr(expr, orderBy) {
+		return `json_group_array(json(${expr}) ORDER BY ${orderBy})`;
 	},
 	jsonAggFilterExpr(expr, predicate) {
 		return `json_group_array(json(${expr})) FILTER (WHERE ${predicate})`;

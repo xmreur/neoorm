@@ -97,7 +97,6 @@ export interface StringFilter<T extends string = string> {
 	startsWith?: T;
 	endsWith?: T;
 	search?: T;
-	searchTs?: string | SearchTsQuery;
 	mode?: QueryMode;
 	in?: readonly T[];
 	notIn?: readonly T[];
@@ -105,11 +104,30 @@ export interface StringFilter<T extends string = string> {
 	isNotNull?: true;
 }
 
+/** String filters plus `searchTs`. Only `text`, `citext`, and `tsvector`. */
+export interface TextSearchFilter<T extends string = string>
+	extends StringFilter<T> {
+	searchTs?: string | SearchTsQuery;
+}
+
 type JsonPathWhere = {
 	segments: readonly string[];
 	equals?: unknown;
 	jsonContains?: unknown;
 };
+
+/** Named so type errors point at the filter instead of expanding it. */
+export interface ArrayFilter<T> {
+	equals?: readonly T[] | null;
+	/** Column contains this element (`= ANY` / JSON membership). */
+	has?: T;
+	/** Column contains every element (`@>` / JSON containment). */
+	hasEvery?: readonly T[];
+	/** Column contains at least one element (`&&` / JSON overlap). */
+	hasSome?: readonly T[];
+	isNull?: true;
+	isNotNull?: true;
+}
 
 /** Named so type errors point at the filter instead of expanding it. */
 export interface JsonFilter<T> {
@@ -150,6 +168,8 @@ type PluginWhereForColumn<TCol extends ColumnDef> = [
 				keyof PluginColumnWhereOperators]
 		: unknown;
 
+type ArrayItem<T> = NonNullable<T> extends readonly (infer E)[] ? E : never;
+
 type CoreColumnWhereOperators<
 	TCol extends ColumnDef,
 	TSchema extends Record<string, TableDef> = Record<string, TableDef>,
@@ -158,11 +178,19 @@ type CoreColumnWhereOperators<
 		? ComparableFilter<string>
 		: ColumnKindOf<TCol> extends "json" | "jsonb"
 			? JsonFilter<InferColumnValue<TCol, TSchema>>
-			: TCol extends ColumnBuilder<unknown, infer _M>
-				? WhereOperators<InferColumnValue<TCol, TSchema>>
-				: TCol extends FkBuilder
-					? WhereOperators<InferColumnValue<TCol, TSchema>>
-					: WhereOperators<InferColumnValue<TCol, TSchema>>;
+			: ColumnKindOf<TCol> extends "text" | "citext" | "tsvector"
+				? TextSearchFilter<string>
+				: ColumnKindOf<TCol> extends
+							| "textArray"
+							| "intArray"
+							| "uuidArray"
+							| "enumArray"
+					? ArrayFilter<ArrayItem<InferColumnValue<TCol, TSchema>>>
+					: TCol extends ColumnBuilder<unknown, infer _M>
+						? WhereOperators<InferColumnValue<TCol, TSchema>>
+						: TCol extends FkBuilder
+							? WhereOperators<InferColumnValue<TCol, TSchema>>
+							: WhereOperators<InferColumnValue<TCol, TSchema>>;
 
 type InferColumnWhereOperators<
 	TCol extends ColumnDef,

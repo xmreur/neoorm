@@ -1,3 +1,10 @@
+---
+title: MariaDB
+description: MariaDB 10.11 setup, type mapping, and limitations.
+group: dialects
+order: 40
+---
+
 # MariaDB
 
 MariaDB 10.11 LTS is a first-class dialect via the optional official `mariadb` connector. Schema DSL, codegen, migrations, and the query client work the same way as PostgreSQL, with the storage and SQL differences below.
@@ -80,7 +87,7 @@ bunx neoorm migrate reset --force
 ```
 
 - Deploy lock is `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection.
-- InnoDB DDL autocommits. A failed `migrate deploy` can leave tables without a ledger row — use `migrate reset --force` locally or `migrate dev` catch-up. See [Migrations](migrations.md).
+- InnoDB DDL autocommits. `migrate deploy` records each committed statement in `_neoorm_migration_progress` and resumes there on the next run. See [Migrations](migrations.md).
 - `migrate reset` sets `FOREIGN_KEY_CHECKS=0`, drops all tables in the current database, then re-enables checks and re-applies migrations.
 - `db pull` introspects `information_schema`. MariaDB `JSON` columns are often `LONGTEXT` plus a `json_valid()` CHECK; NeoOrm maps those back to `jsonb()`.
 
@@ -149,6 +156,6 @@ Simple has-many includes (`with: { posts: true }`) on `findMany`, `findById`, an
 
 `createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count inside a transaction and assumes consecutive autoincrement values.
 
-Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based.
+Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based. `skip` without `take` is `LIMIT 18446744073709551615 OFFSET n`, because MariaDB rejects a bare `OFFSET`.
 
 Everything else — relations, nested writes, cursor pagination, aggregates, `groupBy`, savepoint-based nested transactions — behaves the same as on PostgreSQL.

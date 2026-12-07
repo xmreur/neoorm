@@ -1,3 +1,8 @@
+export {
+	qualifiedSqlTable,
+	quoteSqlIdent,
+} from "../../src/studio/sql-ident.js";
+
 export type StudioColumnMeta = {
 	tsName: string;
 	sqlName: string;
@@ -129,8 +134,12 @@ export class StudioApiError extends Error {
 		this.name = "StudioApiError";
 		this.status = status;
 		this.code = body.error.code;
-		this.detail = body.error.detail;
-		this.columnTsName = body.error.columnTsName;
+		if (body.error.detail !== undefined) {
+			this.detail = body.error.detail;
+		}
+		if (body.error.columnTsName !== undefined) {
+			this.columnTsName = body.error.columnTsName;
+		}
 	}
 }
 
@@ -145,14 +154,30 @@ export function setToken(value: string): void {
 	else localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
+export type ExportQuery = {
+	where?: string;
+	orderBy?: string;
+	q?: string;
+	take?: number;
+	skip?: number;
+};
+
 /** Download an export with the auth header so the token stays out of the URL. */
 export async function downloadExport(
 	accessor: string,
 	format: string,
+	query: ExportQuery = {},
 ): Promise<void> {
-	const res = await request(
-		`/api/export?accessor=${encodeURIComponent(accessor)}&format=${encodeURIComponent(format)}`,
-	);
+	const params = new URLSearchParams({
+		accessor,
+		format,
+	});
+	if (query.where) params.set("where", query.where);
+	if (query.orderBy) params.set("orderBy", query.orderBy);
+	if (query.q) params.set("q", query.q);
+	if (query.take !== undefined) params.set("take", String(query.take));
+	if (query.skip !== undefined) params.set("skip", String(query.skip));
+	const res = await request(`/api/export?${params.toString()}`);
 	if (!res.ok) {
 		await parse(res);
 		return;

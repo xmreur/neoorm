@@ -1,3 +1,11 @@
+import {
+	defineSchema,
+	table as defineTable,
+	enumType,
+	id,
+	index,
+	text,
+} from "neoorm/schema";
 import { describe, expect, it } from "vitest";
 import {
 	columnsEqual,
@@ -6,7 +14,12 @@ import {
 	formatDestructiveWarnings,
 	resolveMigrationSql,
 } from "../src/codegen/diff-manifest.js";
-import { postgresDialect } from "../src/dialect/postgres.js";
+import { schemaToManifest } from "../src/codegen/schema-to-manifest.js";
+import { mysqlDialect } from "../src/dialect/mysql.js";
+import {
+	applySchemaToManifest,
+	postgresDialect,
+} from "../src/dialect/postgres.js";
 import { sqliteDialect } from "../src/dialect/sqlite.js";
 import type {
 	Manifest,
@@ -296,6 +309,335 @@ describe("diffManifest", () => {
 		const { sql, destructive } = diffManifest(prev, next);
 		expect(sql.some((s) => s.includes('DROP TABLE "posts"'))).toBe(true);
 		expect(destructive.some((d) => d.kind === "drop_table")).toBe(true);
+	});
+
+	it("renames a table when the accessor stays and the SQL name is unique", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns),
+		});
+		const next = manifest({
+			users: table("users", "accounts", columns),
+		});
+
+		const diff = diffManifest(prev, next);
+		expect(diff.sql).toEqual(['ALTER TABLE "users" RENAME TO "accounts";']);
+		expect(diff.destructive).toEqual([]);
+		expect(diff.sql.some((s) => s.includes("DROP TABLE"))).toBe(false);
+		expect(diff.sql.some((s) => s.includes("CREATE TABLE"))).toBe(false);
+
+		const resolved = resolveMigrationSql(diff, prev, next, false);
+		expect(resolved.sql).toEqual(diff.sql);
+		expect(resolved.blocked).toEqual([]);
+
+		const reversed = diffManifest(next, prev);
+		expect(reversed.sql).toEqual([
+			'ALTER TABLE "accounts" RENAME TO "users";',
+		]);
+	});
+
+	it("renames an index when a table rename changes its SQL name", () => {
+		const columns = {
+			id: id(),
+			title: text().notNull(),
+		};
+		const prev = schemaToManifest(
+			defineSchema({
+				posts: defineTable("posts", columns, (t) => [index(t.title)]),
+			}),
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				posts: defineTable("articles", columns, (t) => [
+					index(t.title),
+				]),
+			}),
+		);
+
+		expect(diffManifest(prev, next).sql).toEqual([
+			'ALTER TABLE "posts" RENAME TO "articles";',
+			'ALTER INDEX "posts_title_idx" RENAME TO "articles_title_idx";',
+		]);
+		expect(diffManifest(prev, next, mysqlDialect).sql).toEqual([
+			"ALTER TABLE `posts` RENAME TO `articles`;",
+			"ALTER TABLE `articles` RENAME INDEX `posts_title_idx` TO `articles_title_idx`;",
+		]);
+		expect(diffManifest(prev, next, sqliteDialect).sql).toEqual([
+			'ALTER TABLE "posts" RENAME TO "articles";',
+			'DROP INDEX IF EXISTS "posts_title_idx";',
+			'CREATE INDEX "articles_title_idx" ON "articles" ("title");',
+		]);
+	});
+
+	it("drops and recreates an index when the shape changes", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+			col("title", "title", { nullable: false }),
+			col("body", "body", { nullable: false }),
+		];
+		const prev = manifest({
+			posts: table("posts", "posts", columns, {
+				indexes: [
+					{
+						name: "title",
+						sqlName: "posts_title_idx",
+						columns: ["title"],
+						unique: false,
+					},
+				],
+			}),
+		});
+		const next = manifest({
+			posts: table("posts", "articles", columns, {
+				indexes: [
+					{
+						name: "body",
+						sqlName: "articles_body_idx",
+						columns: ["body"],
+						unique: false,
+					},
+				],
+			}),
+		});
+
+		const { sql } = diffManifest(prev, next);
+		expect(sql.some((s) => s.includes("RENAME INDEX"))).toBe(false);
+		expect(
+			sql.some((s) =>
+				s.includes('DROP INDEX IF EXISTS "posts_title_idx"'),
+			),
+		).toBe(true);
+		expect(
+			sql.some((s) =>
+				s.includes('CREATE INDEX "articles_body_idx" ON "articles"'),
+			),
+		).toBe(true);
+	});
+
+	it("applies column changes to the new table name after a rename", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "accounts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", {}),
+			]),
+		});
+
+		const { sql } = diffManifest(prev, next);
+		const renameAt = sql.findIndex((s) => s.includes("RENAME TO"));
+		const addAt = sql.findIndex((s) => s.includes("ADD COLUMN"));
+		expect(renameAt).toBeGreaterThanOrEqual(0);
+		expect(addAt).toBeGreaterThan(renameAt);
+		expect(sql[addAt]).toContain('"accounts"');
+	});
+
+	it("keeps foreign keys that point at a renamed table", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+			posts: table("posts", "posts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("authorId", "author_id", {
+					kind: "fk",
+					fkTarget: "users.id",
+					nullable: false,
+				}),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "accounts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+			posts: table("posts", "posts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("authorId", "author_id", {
+					kind: "fk",
+					fkTarget: "accounts.id",
+					nullable: false,
+				}),
+			]),
+		});
+
+		const { sql, destructive } = diffManifest(prev, next);
+		expect(sql).toEqual(['ALTER TABLE "users" RENAME TO "accounts";']);
+		expect(destructive.some((change) => change.kind === "drop_fk")).toBe(
+			false,
+		);
+	});
+
+	it("does not rename when the next SQL name is already taken", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns),
+			accounts: table("accounts", "accounts", columns),
+		});
+		const next = manifest({
+			users: table("users", "accounts", columns),
+			accounts: table("accounts", "accounts", columns),
+		});
+
+		const { sql } = diffManifest(prev, next);
+		expect(sql.some((s) => s.includes("RENAME TO"))).toBe(false);
+		expect(sql.some((s) => s.includes('DROP TABLE "users"'))).toBe(true);
+	});
+
+	it("keeps a table when only the accessor changes", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns),
+		});
+		const next = manifest({
+			accounts: table("accounts", "users", columns),
+		});
+
+		const { sql } = diffManifest(prev, next);
+		expect(sql.some((s) => s.includes("DROP TABLE"))).toBe(false);
+		expect(sql.some((s) => s.includes("CREATE TABLE"))).toBe(false);
+		expect(sql.some((s) => s.includes("RENAME TO"))).toBe(false);
+	});
+
+	it("quotes a table rename for SQLite and MySQL", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns),
+		});
+		const next = manifest({
+			users: table("users", "accounts", columns),
+		});
+
+		expect(diffManifest(prev, next, sqliteDialect).sql).toEqual([
+			'ALTER TABLE "users" RENAME TO "accounts";',
+		]);
+		expect(diffManifest(prev, next, mysqlDialect).sql).toEqual([
+			"ALTER TABLE `users` RENAME TO `accounts`;",
+		]);
+	});
+
+	it("copies a SQLite rebuild from the old table name", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: true }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "accounts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: false }),
+			]),
+		});
+
+		const { sql } = diffManifest(prev, next, sqliteDialect);
+		expect(sql.some((s) => s.includes('FROM "users"'))).toBe(true);
+		expect(sql.some((s) => s.includes('FROM "accounts"'))).toBe(false);
+		expect(sql.some((s) => s.includes('RENAME TO "accounts"'))).toBe(true);
+	});
+
+	it("qualifies the source when renaming inside a non-public schema", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns, { schemaName: "tenant" }),
+		});
+		const next = manifest({
+			users: table("users", "accounts", columns, {
+				schemaName: "tenant",
+			}),
+		});
+
+		expect(diffManifest(prev, next).sql).toContain(
+			'ALTER TABLE "tenant"."users" RENAME TO "accounts";',
+		);
+	});
+
+	it("moves a table when its schema changes", () => {
+		const columns = [
+			col("id", "id", { kind: "id", primary: true, nullable: false }),
+		];
+		const prev = manifest({
+			users: table("users", "users", columns),
+		});
+		const next = manifest({
+			users: table("users", "users", columns, { schemaName: "app" }),
+		});
+
+		expect(diffManifest(prev, next).sql).toEqual([
+			'CREATE SCHEMA IF NOT EXISTS "app";',
+			'ALTER TABLE "public"."users" SET SCHEMA "app";',
+		]);
+	});
+
+	it("schema-qualifies index and enum DDL outside public", () => {
+		const columns = {
+			id: id(),
+			title: text().notNull(),
+			status: enumType(["draft", "published"]),
+		};
+		const prev = applySchemaToManifest(
+			schemaToManifest(
+				defineSchema({
+					posts: defineTable(columns, (t) => [index(t.title)]),
+				}),
+				undefined,
+				{ enumMode: "native" },
+			),
+			"app",
+		);
+		const next = applySchemaToManifest(
+			schemaToManifest(
+				defineSchema({
+					posts: defineTable({
+						id: id(),
+						status: enumType(["draft", "published"]),
+					}),
+				}),
+				undefined,
+				{ enumMode: "native" },
+			),
+			"app",
+		);
+
+		const created = diffManifest(null, prev).sql.join("\n");
+		expect(created).toContain(
+			"CREATE TYPE \"app\".\"posts_status\" AS ENUM ('draft', 'published');",
+		);
+		expect(created).toContain('"status" "app"."posts_status"');
+
+		const { sql } = diffManifest(prev, next);
+		expect(sql).toContain('DROP INDEX IF EXISTS "app"."posts_title_idx";');
+	});
+
+	it("moves an existing enum type with the schema", () => {
+		const source = defineSchema({
+			posts: defineTable({
+				id: id(),
+				status: enumType(["draft", "published"]),
+			}),
+		});
+		const prev = schemaToManifest(source, undefined, {
+			enumMode: "native",
+		});
+		const next = applySchemaToManifest(prev, "app");
+
+		const sql = diffManifest(prev, next).sql;
+		expect(sql).toContain(
+			'ALTER TYPE "public"."posts_status" SET SCHEMA "app";',
+		);
+		expect(sql).toContain('ALTER TABLE "public"."posts" SET SCHEMA "app";');
 	});
 
 	it("detects add column, drop column, and rename column", () => {
@@ -795,6 +1137,198 @@ describe("resolveMigrationSql", () => {
 		expect(allowed.blocked).toEqual([]);
 	});
 
+	it("blocks ADD COLUMN NOT NULL without a default, including with --accept-data-loss", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("bio", "bio", { nullable: false }),
+			]),
+		});
+
+		const diff = diffManifest(prev, next);
+		expect(diff.sql.some((s) => s.includes('ADD COLUMN "bio"'))).toBe(true);
+		expect(diff.sql.some((s) => s.includes("NOT NULL"))).toBe(true);
+		expect(
+			diff.destructive.some(
+				(change) => change.kind === "add_column_not_null",
+			),
+		).toBe(true);
+
+		for (const accept of [false, true]) {
+			const resolved = resolveMigrationSql(diff, prev, next, accept);
+			expect(
+				resolved.sql.some((s) => s.includes('ADD COLUMN "bio"')),
+			).toBe(false);
+			expect(
+				resolved.blocked.some(
+					(change) => change.kind === "add_column_not_null",
+				),
+			).toBe(true);
+		}
+	});
+
+	it("allows ADD COLUMN NOT NULL when a default or serial fills existing rows", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const withDefault = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("bio", "bio", { nullable: false, defaultValue: "x" }),
+			]),
+		});
+		const withNow = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("createdAt", "created_at", {
+					kind: "timestamp",
+					nullable: false,
+					defaultNow: true,
+				}),
+			]),
+		});
+		const withSerial = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("n", "n", { kind: "serial", nullable: false }),
+			]),
+		});
+
+		for (const next of [withDefault, withNow, withSerial]) {
+			const diff = diffManifest(prev, next);
+			expect(
+				diff.destructive.some(
+					(change) => change.kind === "add_column_not_null",
+				),
+			).toBe(false);
+			const resolved = resolveMigrationSql(diff, prev, next, false);
+			expect(resolved.sql.some((s) => s.includes("ADD COLUMN"))).toBe(
+				true,
+			);
+			expect(resolved.blocked).toEqual([]);
+		}
+	});
+
+	it("blocks SET NOT NULL even when a default is added in the same alter", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: true }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: false, defaultValue: "anon" }),
+			]),
+		});
+
+		const diff = diffManifest(prev, next);
+		expect(diff.sql.some((s) => s.includes("SET NOT NULL"))).toBe(true);
+		expect(
+			diff.destructive.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+
+		const safe = resolveMigrationSql(diff, prev, next, false);
+		expect(safe.sql.some((s) => s.includes("SET NOT NULL"))).toBe(false);
+		expect(safe.sql.some((s) => s.includes("SET DEFAULT 'anon'"))).toBe(
+			true,
+		);
+		expect(
+			safe.blocked.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+
+		const accepted = resolveMigrationSql(diff, prev, next, true);
+		expect(accepted.sql.some((s) => s.includes("SET NOT NULL"))).toBe(
+			false,
+		);
+		expect(
+			accepted.blocked.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+	});
+
+	it("strips a SQLite rebuild that would copy nulls into a NOT NULL column", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: true }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", { nullable: false }),
+			]),
+		});
+
+		const diff = diffManifest(prev, next, sqliteDialect);
+		expect(diff.sql.some((s) => s.includes("__neoorm_users_new"))).toBe(
+			true,
+		);
+		expect(
+			diff.destructive.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+		const resolved = resolveMigrationSql(
+			diff,
+			prev,
+			next,
+			true,
+			sqliteDialect,
+		);
+		expect(resolved.sql.some((s) => s.includes("__neoorm_users_new"))).toBe(
+			false,
+		);
+		expect(
+			resolved.blocked.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+	});
+
+	it("keeps a MySQL type change nullable when SET NOT NULL is blocked", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", {
+					kind: "text",
+					nullable: true,
+					typeOptions: { maxLength: 20 },
+				}),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("name", "name", {
+					kind: "text",
+					nullable: false,
+					typeOptions: { maxLength: 40 },
+				}),
+			]),
+		});
+
+		const diff = diffManifest(prev, next, mysqlDialect);
+		const resolved = resolveMigrationSql(
+			diff,
+			prev,
+			next,
+			false,
+			mysqlDialect,
+		);
+		const modify = resolved.sql.find((s) => s.includes("MODIFY COLUMN"));
+		expect(modify).toBeDefined();
+		expect(modify).toContain("NULL");
+		expect(modify).not.toContain("NOT NULL");
+		expect(
+			resolved.blocked.some((change) => change.kind === "set_not_null"),
+		).toBe(true);
+	});
+
 	it("drops check constraints with IF EXISTS when adding .check() later", () => {
 		const prev = manifest({
 			items: table("items", "items", [
@@ -827,6 +1361,73 @@ describe("resolveMigrationSql", () => {
 					!statement.includes("IF EXISTS"),
 			),
 		).toBe(false);
+	});
+
+	it("diffs a primaryKey() change and keeps it manual", () => {
+		const columns = [
+			col("a", "a", { nullable: false }),
+			col("b", "b", { nullable: false }),
+			col("c", "c", { nullable: false }),
+		];
+		const prev = manifest({
+			items: table("items", "items", columns, {
+				primaryKey: ["a", "b"],
+			}),
+		});
+		const next = manifest({
+			items: table("items", "items", columns, {
+				primaryKey: ["a", "c"],
+			}),
+		});
+
+		const diff = diffManifest(prev, next);
+		expect(diff.sql).toEqual([]);
+		expect(diff.destructive.map((change) => change.kind)).toEqual([
+			"alter_primary_key",
+		]);
+		expect(diff.destructive[0]?.detail).toContain("(a, b)");
+		expect(diff.destructive[0]?.detail).toContain("(a, c)");
+
+		const accepted = resolveMigrationSql(diff, prev, next, true);
+		expect(accepted.sql).toEqual([]);
+		expect(accepted.blocked.map((change) => change.kind)).toEqual([
+			"alter_primary_key",
+		]);
+	});
+
+	it("diffs a .primary() toggle as one manual primary key change", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { nullable: false, primary: true }),
+				col("email", "email", { nullable: false }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { nullable: false }),
+				col("email", "email", { nullable: false, primary: true }),
+			]),
+		});
+
+		const diff = diffManifest(prev, next, postgresDialect);
+		expect(diff.sql).toEqual([]);
+		expect(diff.destructive).toHaveLength(1);
+		expect(diff.destructive[0]?.kind).toBe("alter_primary_key");
+		expect(diff.destructive[0]?.sql).toContain("id -> email");
+
+		const mysql = diffManifest(prev, next, mysqlDialect);
+		expect(mysql.sql.join("\n")).not.toContain("PRIMARY KEY");
+		const accepted = resolveMigrationSql(
+			mysql,
+			prev,
+			next,
+			true,
+			mysqlDialect,
+		);
+		expect(accepted.sql.join("\n")).not.toContain("PRIMARY KEY");
+		expect(accepted.blocked.map((change) => change.kind)).toEqual([
+			"alter_primary_key",
+		]);
 	});
 });
 

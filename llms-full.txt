@@ -1,8 +1,10 @@
-# NeoOrm
+# NeoORM
 
-> NeoOrm is a TypeScript-first SQL ORM: schema → codegen → typed client for PostgreSQL, SQLite, MySQL, and MariaDB. You own the SQL; it handles the boilerplate.
+> NeoORM is a TypeScript-first SQL ORM: schema → codegen → typed client for PostgreSQL, SQLite, MySQL, and MariaDB. You own the SQL; it handles the boilerplate.
 
 ## Getting started
+
+# Getting started
 
 ## Scaffold a new project
 
@@ -163,7 +165,7 @@ Raw `db.sql` uses the same compiler as `neoorm/sql`. With PostgreSQL `schema: "t
 
 Reuse an existing `pg` pool with `createNeoOrmClientFromPool(manifest, pool)`, or an existing SQLite handle with `createNeoOrmClientFromSqlite(manifest, database)`. `$disconnect()` does not close a borrowed pool or database — close it yourself when every consumer is done.
 
-Log compiled SQL with `beforeQuery` / `afterQuery` on the same options object (see [Queries](queries.md#logging-sql)).
+Log compiled SQL with `beforeQuery` / `afterQuery` on the same options object (see [Raw SQL & logging](raw-sql.md#logging-sql)).
 
 PostgreSQL data queries use named prepared statements by default. Set `preparedStatements: false` if you use transaction-mode PgBouncer (named prepares are not supported there).
 
@@ -184,568 +186,145 @@ const db = createNeoOrmClient(manifest, {
 
 For full `pg.Pool` control (custom host/user, event handlers), construct the pool yourself and pass it to `createNeoOrmClientFromPool`.
 
-## Examples
+## Configuration
 
-Copy-paste patterns for common NeoOrm tasks. The full runnable blog demo lives in [`examples/blog/`](https://github.com/xmreur/neoorm/tree/main/examples/blog) (`schema.ts` + `queries.example.ts`). PostGIS sample: [`examples/postgis/`](https://github.com/xmreur/neoorm/tree/main/examples/postgis).
+# Configuration
 
-Run `neoorm docs` to browse all documentation locally.
-
-## Blog schema
-
-A small CMS-style schema used throughout these examples:
-
-```ts
-import {
-  bool,
-  decimal,
-  defineSchema,
-  enumType,
-  fk,
-  id,
-  int,
-  jsonb,
-  many,
-  table,
-  text,
-  timestamps,
-  uuid,
-} from "neoorm/schema";
-
-export const schema = defineSchema({
-  users: table({
-    id: uuid().primary(),
-    email: text().notNull().unique(),
-    name: text(),
-    password: text().notNull().hidden(),
-    ...timestamps(),
-  }),
-
-  profiles: table({
-    id: id(),
-    userId: fk("users").notNull().unique().onDelete("cascade"),
-    bio: text(),
-    avatarUrl: text(),
-  }),
-
-  posts: table({
-    id: id(),
-    authorId: fk("users").notNull().index().onDelete("restrict"),
-    title: text().notNull(),
-    body: text().notNull(),
-    published: bool().notNull().default(false),
-    views: int().notNull().default(0),
-    status: enumType(["draft", "published", "archived"]).notNull().default("draft"),
-    metadata: jsonb<Record<string, unknown>>(),
-    price: decimal({ precision: 10, scale: 2 }),
-    ...timestamps(),
-    tags: many("tags"),
-  }),
-
-  comments: table({
-    id: id(),
-    postId: fk("posts").notNull().onDelete("cascade"),
-    authorId: fk("users").notNull(),
-    body: text().notNull(),
-    createdAt: timestamps().createdAt,
-  }),
-
-  tags: table({
-    id: id(),
-    slug: text().notNull().unique(),
-    name: text().notNull(),
-  }),
-});
-```
-
-Generate the client, then import it:
-
-```ts
-import { db } from "./neoorm/client.js";
-```
-
-## CRUD basics
-
-```ts
-// Create
-const user = await db.users.create({
-  data: { email: "alice@example.com", name: "Alice", password: "secret" },
-});
-
-// Create and return full row
-const post = await db.posts.create({
-  data: {
-    title: "Hello",
-    body: "World",
-    authorId: user.id,
-  },
-  returnCreated: true,
-});
-
-// Find by primary key
-const found = await db.users.findById(user.id);
-
-// Find first match
-const draft = await db.posts.findFirst({
-  where: { published: false },
-  orderBy: { createdAt: "desc" },
-});
-
-// Update
-await db.users.updateById(user.id, {
-  data: { name: "Alice Smith" },
-});
-
-// Update many
-await db.posts.updateMany({
-  where: { published: false },
-  data: { views: 0 },
-});
-
-// Delete
-await db.posts.delete({ where: { id: post.id } });
-await db.users.deleteById(user.id);
-```
-
-## Nested reads (`with`)
-
-```ts
-const user = await db.users.findById("user_1", {
-  with: {
-    profile: true,
-    posts: {
-      where: { published: true },
-      orderBy: { createdAt: "desc" },
-      take: 10,
-      with: {
-        comments: {
-          orderBy: { createdAt: "desc" },
-          take: 5,
-          with: { author: { select: { id: true, name: true } } },
-        },
-        tags: true,
-      },
-    },
-  },
-});
-```
-
-Select only specific columns:
-
-```ts
-const users = await db.users.findMany({
-  select: { id: true, email: true },
-  with: {
-    posts: { select: { title: true, published: true } },
-  },
-});
-```
-
-Omit columns at query time (dropped from the `SELECT`):
-
-```ts
-const user = await db.users.findById("user_1", {
-  omit: { createdAt: true, updatedAt: true },
-});
-```
-
-## Where filters
-
-```ts
-// Equality and operators
-const posts = await db.posts.findMany({
-  where: {
-    published: true,
-    views: { gte: 100 },
-    title: { contains: "ORM" },
-  },
-});
-
-// Case-insensitive search
-const hits = await db.posts.findMany({
-  where: { title: { contains: "orm", mode: "insensitive" } },
-});
-
-// Logical combinators
-const filtered = await db.posts.findMany({
-  where: {
-    OR: [
-      { status: "published" },
-      { AND: [{ published: true }, { views: { gt: 50 } }] },
-    ],
-  },
-});
-
-// Filter through relations
-const authors = await db.users.findMany({
-  where: {
-    posts: { some: { published: true, tags: { some: { slug: "typescript" } } } },
-  },
-});
-
-// JSONB containment
-const featured = await db.posts.findMany({
-  where: {
-    metadata: {
-      jsonContains: { featured: true, category: "engineering" },
-    },
-  },
-});
-
-// Exists / count helpers
-const taken = await db.users.exists({ where: { email: "alice@example.com" } });
-const total = await db.posts.count({ where: { published: true } });
-```
-
-## Relation writes
-
-Create with nested relations in one call:
-
-```ts
-const post = await db.posts.create({
-  data: {
-    title: "NeoORM",
-    body: "Typed relations and JSONB.",
-    published: true,
-    status: "published",
-    author: { connect: { id: "user_1" } },
-    tags: {
-      connectOrCreate: [
-        {
-          where: { slug: "orm" },
-          create: { slug: "orm", name: "ORM" },
-        },
-      ],
-    },
-  },
-  with: { author: true, tags: true },
-});
-```
-
-Update relations on an existing row:
-
-```ts
-await db.posts.update({
-  where: { id: post.id },
-  data: {
-    views: { increment: 1 },
-    comments: {
-      create: [
-        {
-          body: "Great post!",
-          author: { connect: { id: "user_1" } },
-        },
-      ],
-    },
-    tags: { set: [{ id: "tag_1" }, { id: "tag_2" }] },
-  },
-});
-```
-
-`connect`, `disconnect`, `set`, `create`, and `delete` work on to-one, one-to-many, and many-to-many relations. See [Relation writes](relations.md).
-
-## Pagination
-
-Offset/limit:
-
-```ts
-const page = await db.posts.findMany({
-  where: { published: true },
-  orderBy: { createdAt: "desc" },
-  take: 20,
-  skip: 40,
-});
-```
-
-Keyset (cursor) pagination for feeds:
-
-```ts
-let cursor: { createdAt: Date; id: string } | null = null;
-
-const page = await db.posts.paginate({
-  where: { published: true },
-  orderBy: { createdAt: "desc" },
-  take: 20,
-  omit: { body: true },
-  ...(cursor ? { after: cursor } : {}),
-});
-
-cursor = page.nextCursor;
-// page.items, page.hasMore, page.hasPrevious
-```
-
-## Aggregations
-
-```ts
-const byStatus = await db.posts.groupBy({
-  by: ["status"],
-  _count: true,
-  orderBy: { _count: "desc" },
-});
-
-const stats = await db.posts.aggregate({
-  _count: true,
-  _avg: { views: true },
-  where: { published: true },
-});
-```
-
-## Transactions
-
-Batch steps (single transaction):
-
-```ts
-let authorId!: string;
-const [author, post] = await db.$transaction([
-  async (tx) => {
-    const created = await tx.users.create({
-      data: {
-        email: "author@example.com",
-        name: "Author",
-        password: "secret",
-      },
-    });
-    authorId = created.id;
-    return created;
-  },
-  (tx) =>
-    tx.posts.create({
-      data: {
-        title: "Transactional post",
-        body: "...",
-        author: { connect: { id: authorId } },
-      },
-    }),
-]);
-```
-
-Interactive callback with rollback:
-
-```ts
-await db.$transaction(async (tx) => {
-  const user = await tx.users.create({
-    data: { email: "x@y.z", name: "Temp", password: "secret" },
-  });
-  await tx.posts.create({
-    data: {
-      title: "Draft",
-      body: "...",
-      author: { connect: { id: user.id } },
-    },
-  });
-  // throw to roll back everything
-});
-```
-
-Nested savepoints:
-
-```ts
-await db.$transaction(async (tx) => {
-  await tx.users.create({
-    data: { email: "outer@x.y", name: "Outer", password: "secret" },
-  });
-
-  await tx.$transaction(async (nested) => {
-    await nested.users.create({
-      data: { email: "inner@x.y", name: "Inner", password: "secret" },
-    });
-    throw new Error("roll back inner only");
-  }).catch(() => undefined);
-});
-```
-
-## Raw SQL
-
-Use `db.sql` when you need full SQL control. It uses the same compiler as `neoorm/sql` (`sql`, `sqlId`, nested fragments). `sqlBuilder` covers select/join/where/group/order/limit with bound params — interpolate `.compile()` into `db.sql` for HAVING or other raw tails.
-
-```ts
-import { sql, sqlBuilder, sqlId } from "neoorm/sql";
-
-const rows = await db.sql`
-  SELECT u.id, u.email, count(p.id) AS post_count
-  FROM users u
-  LEFT JOIN posts p ON p.author_id = u.id
-  GROUP BY u.id, u.email
-  ORDER BY post_count DESC
-`;
-
-const email = "a@b.com";
-const ident = sqlId("users");
-const filter = sql`email = ${email}`;
-const named = await db.sql`SELECT * FROM ${ident} WHERE ${filter}`;
-
-const grouped = sqlBuilder
-  .selectFrom("users")
-  .leftJoin("posts", "posts.author_id", "users.id")
-  .select(["users.id", "users.email"])
-  .where("users.email", "=", email)
-  .groupBy("users.id", "users.email")
-  .limit(10)
-  .compile();
-const dashboard = await db.sql`${grouped} HAVING count(posts.id) > ${0}`;
-```
-
-## API responses (`strip`)
-
-Hidden columns are omitted from default queries. For login, use `includeHidden: true`, verify, then strip before sending JSON:
-
-```ts
-const user = await db.users.findFirst({
-  where: { email: input.email },
-  includeHidden: true,
-});
-
-if (!user || !verifyPassword(input.password, user.password)) {
-  throw new Error("Invalid credentials");
-}
-
-return user.strip(); // plain object without password
-return user.strip({ refreshToken: true }); // hidden + extra fields
-```
-
-`.strip()` is non-enumerable and returns a plain object. See [Queries → API responses](queries.md#api-responses-strip).
-
-## Explicit junction table (many-to-many)
-
-Auto-junction works for most cases. For a custom junction table:
-
-```ts
-posts: table({
-  id: id(),
-  tags: many("tags", {
-    through: "postTags",
-    leftKey: "postId",
-    rightKey: "tagId",
-  }),
-}),
-postTags: table("post_tags", {
-  postId: fk("posts").primary(),
-  tagId: fk("tags").primary(),
-}),
-```
-
-`through` is the **accessor** (`postTags`), not the SQL name (`post_tags`).
-
-## SQLite
-
-Same schema and client API — point config at a file:
+The `neoorm.config.ts` file configures schema location, output directory, and datasource.
 
 ```ts
 // neoorm.config.ts
+import { defineConfig } from "neoorm";
+
+export default defineConfig({
+  schema: "./schema.ts",
+  out: "./neoorm",
+  datasource: {
+    provider: "postgresql",
+    url: process.env.DATABASE_URL!,
+    schema: "public",
+    enum: "check",
+  },
+});
+```
+
+CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. A value already in the environment wins when it is different from the `.env` line. Postgres, MySQL, and MariaDB require `connectionString` or `DATABASE_URL` (`MYSQL_URL` / `MARIADB_URL` for those engines). The connection URL is not written to `snapshot.json` or generated `manifest.ts`. SQLite may persist a plain file path or `:memory:` as `sqlitePath`.
+
+`$NAME` and `${NAME}` expand, including names defined later in the file and references whose values are themselves references. `${NAME:-default}` uses `default` only when `NAME` is unset; an empty value stays empty. `\$` is a literal `$`. Unset names become an empty string. A cycle is left as `${NAME}`. Bun loads `.env` on its own and will not replace a variable that is already set, so a `DATABASE_URL` that is still `postgresql://${POSTGRES_USER}:@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}` (or only partly expanded, with `${...}` left in the host) stays invalid and `pg` throws `Invalid URL`. NeoOrm expands that line itself. A `$` that should stay in the value (for example inside a password) has to be written `\$`.
+
+## Options
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `schema` | `string` | required | Path to the schema file |
+| `out` | `string` | required | Output directory for generated files |
+| `datasource.provider` | `"postgresql" \| "postgres" \| "sqlite" \| "mysql" \| "mariadb"` | required | Database provider. `"postgres"` is an alias of `"postgresql"`. |
+| `datasource.url` | `string` | required | Connection string (PostgreSQL / MySQL / MariaDB) or database file path / `:memory:` (SQLite) |
+| `datasource.schema` | `string` | `"public"` | PostgreSQL schema for migrations and queries (SQLite, MySQL, and MariaDB: not applicable) |
+| `datasource.enum` | `"check" \| "union" \| "native"` | `"check"` | How to store enum columns |
+| `generate.zod` | `boolean` | `false` | Emit Select/Create/Update Zod schemas to `out/zod.ts`. See [Zod schemas](zod.md). |
+| `generate.typebox` | `boolean` | `false` | Emit Select/Create/Update TypeBox schemas to `out/typebox.ts`. See [TypeBox schemas](typebox.md). |
+| `generate.elysia` | `boolean` | `false` | Emit Select/Create/Update Elysia `t` schemas to `out/elysia.ts`. See [Elysia schemas](elysia.md). |
+| `seed.file` | `string` | unset | Default seed file, project-root relative. CLI `--file` overrides it. See [Seeding](seeding.md). |
+| `seed.env` | `string` | unset | Default environment: runs `seeds/<env>.ts` next to the schema. CLI `--env` overrides it. |
+
+### Validation emit
+
+Set `generate.zod` to write `out/zod.ts`, `generate.typebox` to write `out/typebox.ts`, and/or `generate.elysia` to write `out/elysia.ts` on `neoorm generate` / `neoorm migrate dev`. Install `zod` (`^4`), `typebox` (`^1`), and/or `elysia` (`>=1.2`) in the app. If a printer is enabled and its peer is missing, generate still writes the file and warns. Codegen uses a library-agnostic IR; Zod, TypeBox 1.x, and Elysia `t` are the shipped printers. See [Zod schemas](zod.md), [TypeBox schemas](typebox.md), and [Elysia schemas](elysia.md).
+
+### SQLite
+
+Set `provider: "sqlite"` and `url` to a file path, a `file:` or `sqlite:` URI, or `":memory:"`. A `postgresql://`, `mysql://`, or other connection URL is rejected so it is not opened as a filename or silently dropped:
+
+```ts
 datasource: {
   provider: "sqlite",
   url: "./dev.db",
 },
 ```
 
-```ts
-import { createNeoOrmClient } from "neoorm";
-import { manifest } from "./neoorm/manifest.js";
+`datasource.schema` is PostgreSQL-only (ignored on SQLite, MySQL, and MariaDB). A non-public schema is created if needed, and index and enum DDL is schema-qualified (`DROP INDEX IF EXISTS "app"."posts_title_idx"`, `CREATE TYPE "app"."posts_status"`). Changing the schema moves each table with `ALTER TABLE … SET SCHEMA` and moves existing enum types the same way. `datasource.enum: "native"` is PostgreSQL `CREATE TYPE` or MySQL/MariaDB column `ENUM`. See [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md).
 
-const db = createNeoOrmClient(manifest, {
-  provider: "sqlite",
-  databasePath: "./dev.db",
-});
+### Enum modes
+
+| Mode | SQL | DB enforcement |
+|------|-----|----------------|
+| `check` (default) | `TEXT` + `CHECK (...)` | yes |
+| `union` | `TEXT` | no (TypeScript union only) |
+| `native` | Postgres `CREATE TYPE ... AS ENUM` or MySQL/MariaDB column `ENUM` | yes |
+
+## Studio
+
+# Studio
+
+`neoorm studio` opens a local web UI for browsing and editing your data — a spreadsheet grid, a SQL console, a query playground, a schema explorer, an ER graph, and migrate status.
+
+```bash
+bunx neoorm studio --open
 ```
 
-See [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md) for type mapping and limitations.
+Studio reads `neoorm.config.ts` (after `.env`, like the other commands) and compiles `schema.ts` live, so the tables you see always match the schema file you just saved. If `schema.ts` does not compile, Studio falls back to `snapshot.json` and shows a banner. It connects with the datasource URL from your config — the connection string is never sent to the browser.
 
-Log compiled SQL:
+## Data grid
 
-```ts
-const db = createNeoOrmClient(manifest, {
-  afterQuery: ({ sql, durationMs }) => {
-    if (durationMs > 50) console.warn(`slow ${durationMs.toFixed(1)}ms`, sql);
-  },
-});
-```
+- Spreadsheet-like browsing with pagination, multi-column sort (Shift+click), column reorder (drag headers), column show/hide, and wrap/truncate.
+- Filters map to real NeoOrm `where` operators: strings (`contains`, `startsWith`, `endsWith`, `search`, insensitive via advanced JSON), numbers/dates (`gt`, `gte`, `lt`, `lte`, `in`), nulls, enums, arrays (`has`, `hasEvery`, `hasSome`), JSON (`jsonContains`, `hasKey`, `path`), plus an advanced JSON box for relation filters (`some`/`every`/`none`), `AND`/`OR`/`NOT`.
+- Table-wide search runs `contains` across text-like columns.
+- Double-click a cell to edit. Edits are staged — press `Save` (or `⌘/Ctrl+S`) to write them, `Esc`-via-banner to discard. Cell editors are type-aware: booleans, enum selects, timestamps, JSON, arrays, UUID generation, `bytea` upload, decimals as strings.
+- Hidden columns (`.hidden()`) are visible in Studio but masked until you reveal them — useful for passwords and secrets, which are fetched with `includeHidden`.
+- `serial`/identity columns are omitted on create; `updatedAt` is read-only.
+- Foreign-key cells link to the referenced row. Trailing `View →` columns navigate has-many and many-to-many relations. Clicking a row opens a detail sheet with a Relations tab for nested writes (`connect`, `connectOrCreate`, `create`, `disconnect`, `set`, `delete`).
+- Select rows to copy as CSV, Markdown, JSON, or SQL `INSERT`s. Import CSV or JSON arrays (up to 5000 rows) with optional `skipDuplicates`. Export the current view in JSON, CSV, Markdown, or SQL. CSV cells that start with `=`, `+`, `-`, `@`, tab, or a carriage return are prefixed with `'` so a spreadsheet does not run them as formulas. Plain numbers such as `-12.50` are left unchanged.
+- Tables without a usable unique key are browse/create-only, and Studio tells you why.
 
-## PostGIS
+## SQL console
 
-```ts
-import "neoorm/plugins/postgis";
-import { geometry, point } from "neoorm/plugins/postgis";
+Run parameterized SQL with dialect-aware highlighting and schema autocomplete (`⌘/Ctrl+Enter` to run). Params are a JSON array (`$1`/`$2` on Postgres/SQLite, `?` on MySQL). Optional `EXPLAIN`. Analyze is `EXPLAIN ANALYZE` on Postgres and MySQL, `EXPLAIN QUERY PLAN` on SQLite, and `ANALYZE` on MariaDB. Query history is kept locally.
 
-places: table({
-  id: id(),
-  name: text().notNull(),
-  location: geometry({ subtype: "Point", srid: 4326 }).notNull(),
-}),
-```
+## Query playground
 
-```ts
-const nearby = await db.places.findMany({
-  where: {
-    location: {
-      dWithin: {
-        geometry: { type: "Point", coordinates: [-122.4, 37.8] },
-        distance: 1000,
-      },
-    },
-  },
-});
-```
+Build `findMany`, `findFirst`, `findUnique`, `findById`, `count`, `exists`, `aggregate`, `groupBy`, and `paginate` calls visually — `where`, `with`, `orderBy`, `select`, cursors — run them through the same client your app uses, and copy any working query as TypeScript (`db.users.findMany({ … })`). `take` is capped at 500, the same limit as the data grid. `findMany` and `groupBy` use that cap when `take` is omitted.
 
-See [Plugins](plugins.md).
+## Schema, ER, migrate
 
-## Schema extras
+- Schema explorer: columns, kinds, constraints, indexes (including partial `WHERE`), foreign keys, and relations per table. Read-only — schema changes belong in `schema.ts` plus `migrate dev`.
+- ER graph: tables as nodes, `1:1` / `1:n` / `n:n` edges, junction tables hidden by default. Click a node to open its data. Drag tables to rearrange — positions, the junction toggle, and the viewport (pan/zoom) persist in `localStorage` per schema. `Reset layout` restores the auto-grid; `Export`/`Import JSON` moves a layout between browsers.
+- Team-shared ER layout (opt-in): restart Studio with `neoorm studio --er-layout ./neoorm.er-layout.json`, switch Scope to `Team`, then `Push to team` / `Pull from team`. The file is committable so the whole team sees the same arrangement. Without the flag the server answers `404` and local layout still works.
+- Migrate status: applied, pending, and orphan migrations. Studio never applies, resets, or rolls back migrations — use the CLI.
 
-Composite unique constraint and partial unique (soft-delete emails):
+## Keyboard
 
-```ts
-import { bool, fk, id, table, text, unique } from "neoorm/schema";
+- `⌘/Ctrl+K` — command palette (jump to tables, views, actions)
+- `⌘/Ctrl+S` in the grid — save staged edits
+- `Esc` in the grid — discard staged edits
+- `⌘/Ctrl+R` in the grid — refresh rows
+- `Alt+N` in the grid — new row
+- `⌘/Ctrl+Enter` in SQL — run query
 
-posts: table(
-  {
-    id: id(),
-    authorId: fk("users").notNull(),
-    title: text().notNull(),
-    published: bool().notNull().default(false),
-  },
-  (t) => [
-    unique(t.authorId, t.title),
-    t.index(t.title).where({ published: true }),
-  ],
-),
+Views are deep-linkable: `#/tables/users?where=…&orderBy=…&q=…`, `#/sql`, `#/query`, `#/schema[/table]`, `#/er`, `#/migrate`.
 
-users: table(
-  {
-    id: id(),
-    email: text().notNull(),
-    deleted: bool().notNull().default(false),
-  },
-  (t) => [t.unique(t.email).where({ deleted: false })],
-),
-```
+## Security
 
-SQL name override when accessor differs from table name:
-
-```ts
-postTags: table("post_tags", {
-  postId: fk("posts").primary(),
-  tagId: fk("tags").primary(),
-}),
-```
-
-## Next steps
-
-| Topic | Doc |
-|-------|-----|
-| Schema DSL | [schema.md](schema.md) |
-| Queries | [queries.md](queries.md) |
-| Relation writes | [relations.md](relations.md) |
-| Migrations | [migrations.md](migrations.md) |
-| CLI | [cli.md](cli.md) |
+- Studio binds `127.0.0.1` by default with no auth token, like `neoorm docs`. Binding a non-loopback host generates a token printed in the terminal. `--open` does not put that token in the browser URL. Paste it into the token field; Studio stores it locally and sends it as a header, including for exports. A `?token=` query parameter is not accepted.
+- Every request must use a `Host` of loopback, the bind address, or (when listening on `0.0.0.0`/`::`) a literal IP on the listen port. API calls with an `Origin` must match the same allowlist. JSON bodies require `Content-Type: application/json`. Together this blocks website CSRF and DNS rebinding; a browser on another origin cannot run SQL or read rows.
+- `--read-only` blocks row mutations, imports, nested writes, and SQL that writes. `SELECT`, `EXPLAIN` of a read query, `PRAGMA`, `SHOW`, and `DESCRIBE` still work. `EXPLAIN` / `EXPLAIN ANALYZE` of a write, data-modifying `WITH` clauses, and `SELECT INTO` are rejected.
+- The browser never receives your datasource URL, and hidden columns stay masked until revealed.
+- Invalid parameters return 400 and oversized bodies return 413. Unexpected failures return a generic error, without filesystem paths or driver text.
 
 ## Schema DSL
 
-NeoOrm **0.8.0** and later uses accessor-based identity: schema keys, `fk("users")`, `many("tags")`, and `through: "postTags"` all refer to **accessors**, not raw SQL names. `schemaToManifest` resolves accessors to SQL before migrations and the typed client are generated.
+# Schema DSL
+
+NeoORM **0.8.0** and later uses accessor-based identity: schema keys, `fk("users")`, `many("tags")`, and `through: "postTags"` all refer to **accessors**, not raw SQL names. `schemaToManifest` resolves accessors to SQL before migrations and the typed client are generated.
+
+For foreign keys, composite keys, self-relations, and many-to-many tables, see [Schema relations](schema-relations.md).
 
 ## Tables and accessors
 
 `defineSchema` keys are TypeScript accessors. By default the SQL table name equals the accessor:
 
 ```ts
-import { defineSchema, fk, id, table, text, timestamps, uuid } from "neoorm/schema";
+import { defineSchema, fk, table, text, timestamps, uuid } from "neoorm/schema";
 
 export const schema = defineSchema({
   users: table({
@@ -766,7 +345,7 @@ export const schema = defineSchema({
 
 Generated row types are the English singular of the accessor: `users` → `User`, `status` → `Status` (not `Statu`).
 
-Column field names use camelCase in TypeScript. By default SQL column names are snake_case (`createdAt` → `created_at`). See [column naming](#column-naming-strategy).
+Column field names use camelCase in TypeScript. By default SQL column names are snake_case (`createdAt` → `created_at`). See [Column naming strategy](#column-naming-strategy).
 
 ## Column types
 
@@ -803,7 +382,7 @@ Column field names use camelCase in TypeScript. By default SQL column names are 
 
 All column builders support `.notNull()`, `.unique()`, `.default(value)`, `.primary()`, `.map(name)`, `.hidden()`, `.index()`, and `.check("sql expression")`. Text columns add `.maxLength()`, `.minLength()`, `.notEmpty()`, `.email()`, and `.url()`. Numeric columns (`int`, `bigint`, `serial`, `decimal`, `real`, `double`) add `.min()`, `.max()`, and `.positive()`.
 
-`.hidden()` marks a column as sensitive. It is omitted from default query output on the root table and on nested `with` includes. Pass `includeHidden: true` when the app needs the value (for example password verification on login). Use `.strip()` to remove any remaining sensitive fields before JSON responses.
+`.hidden()` marks a column as sensitive. It is omitted from default query output on the root table and on nested `with` includes. Pass `includeHidden: true` when the app needs the value (for example password verification on login). Use `.strip()` to remove any remaining sensitive fields before JSON responses. See [Eager loading & projection](loading.md#sensitive-columns-hidden-and-api-responses-strip).
 
 ### Audit timestamps
 
@@ -820,35 +399,184 @@ updatedAt: timestamp().notNull().defaultNow().updatedAt(),
 
 ### Full-text search
 
-`tsvector()` declares a full-text document column (`TSVECTOR` on Postgres, `TEXT` elsewhere). It is maintained by the database — typically a trigger:
+`tsvector()` declares a full-text document column (`TSVECTOR` on Postgres, `TEXT` elsewhere). Keep it in sync with `.generated("expr")`, a stored generated column (`GENERATED ALWAYS AS (expr) STORED` on Postgres, SQLite, MySQL, and MariaDB). Migrations own the expression, and `db pull` round-trips it:
 
 ```ts
 docs: table({
   id: id(),
   title: text().notNull(),
-  body: tsvector(),
+  body: tsvector().notNull().generated("to_tsvector('english', title)"),
+}),
+
+orders: table({
+  qty: int().notNull(),
+  price: int().notNull(),
+  total: int().notNull().generated("qty * price"),
 }),
 ```
 
-```sql
-CREATE OR REPLACE FUNCTION docs_body_tsvector() RETURNS trigger AS $$
-BEGIN
-  NEW.body := to_tsvector('english', NEW.title);
-  RETURN NEW;
-END $$ LANGUAGE plpgsql;
+A hand-written trigger is still outside migrations, so `db pull` will not recreate it. Generated columns are readable and rejected on insert and update. They cannot also have a default, `updatedAt()`, or be `serial()`.
 
-CREATE TRIGGER docs_body_tsvector_trigger
-  BEFORE INSERT OR UPDATE ON docs
-  FOR EACH ROW EXECUTE FUNCTION docs_body_tsvector();
-```
-
-Index it with GIN and query it with the `searchTs` where operator (see [Where clauses](queries.md#column-filters)):
+Index it with GIN and query it with the `searchTs` where operator (see [Filters & aggregates](filters.md#column-filters)):
 
 ```ts
 (t) => [index(t.body).using("gin")],
 // or over plain text without a tsvector column:
 (t) => [index(expr("to_tsvector('english', title)")).using("gin")],
 ```
+
+## Column checks
+
+Use `.check("sql expression")` for custom CHECK constraints, or the typed helpers below. Helpers compile to database CHECK constraints (and `VARCHAR(n)` for text length on Postgres). They are not runtime validators by themselves. With [`generate.zod`](zod.md), [`generate.typebox`](typebox.md), or [`generate.elysia`](elysia.md), the same helpers are copied into generated validation schemas at your API boundary.
+
+### Typed constraint helpers
+
+| Method | Column types | Postgres | SQLite |
+|--------|--------------|----------|--------|
+| `.maxLength(n)` / `text({ maxLength: n })` | `text` | `VARCHAR(n)` | `TEXT` + `CHECK (length(col) <= n)` |
+| `.minLength(n)` | `text`, `citext` | CHECK | CHECK |
+| `.notEmpty()` | `text`, `citext` | CHECK | CHECK |
+| `.email()` | `text`, `citext` | — | — |
+| `.url()` | `text`, `citext` | — | — |
+| `.min(n)` / `.max(n)` | `int`, `bigint`, `serial`, `decimal` | CHECK | CHECK |
+| `.positive()` | same numeric types | CHECK | CHECK |
+
+```ts
+email: text({ maxLength: 255 }).notNull().unique()
+title: text().notNull().minLength(1).maxLength(200)
+bio: text().notEmpty()
+handle: text().notNull().email()
+website: text().notNull().url()
+views: int().notNull().min(0)
+price: decimal({ precision: 10, scale: 2 }).notNull().positive()
+```
+
+`.email()` and `.url()` are validation-only: they do not emit a SQL CHECK. With [`generate.zod`](zod.md), [`generate.typebox`](typebox.md), or [`generate.elysia`](elysia.md), columns named `email` or ending in `Email` (`contactEmail`) become email-format strings, and columns named `url` or ending in `Url` (`avatarUrl`) become URL-format strings. You can also mark any `text` / `citext` column with `.email()` or `.url()`. Foreign keys follow the **referenced** column (`authorEmail` pointing at a uuid PK stays a uuid).
+
+`citext` length helpers use CHECK only (no `VARCHAR`). NULL still bypasses CHECK — pair `.notEmpty()` with `.notNull()` to reject empty strings.
+
+Custom `.check()` expressions are combined with helpers and enum `check` mode using AND. Prefer helpers over raw SQL so constraints use the mapped SQL column name after `.map()`.
+
+```ts
+price: decimal({ precision: 10, scale: 2 }).notNull().check("price >= 0"),
+```
+
+## Indexes and composite keys
+
+Single-column indexes: `.index()` on a column.
+
+Composite constraints use an **array** extras callback:
+
+```ts
+posts: table(
+  {
+    id: id(),
+    authorId: fk("users").notNull(),
+    title: text().notNull(),
+    views: int().notNull().default(0),
+  },
+  (t) => [unique(t.authorId, t.title), index(t.views)],
+),
+```
+
+Helpers: `unique(...cols)`, `index(...cols)`, `primaryKey(...cols)`, `expr("sql")`. `unique()` and `index()` support `.using()`, `.ops()`, `.with()` (bloom only), and `.where()` for partial indexes.
+
+### Index methods and expressions
+
+```ts
+(t) => [
+  index(t.tags).using("gin"),
+  index(t.metadata).using("gin").ops("jsonb_path_ops"),
+  index(t.location).using("gist"),
+  index(t.createdAt).using("brin"),
+  index(t.a, t.b).using("bloom").with({ length: 80, cols: [2, 2] }),
+  unique(expr("lower(email)")),
+  index(t.authorId, expr("date_trunc('day', created_at)")),
+],
+```
+
+Default method is btree (`USING btree` is omitted in SQL). Postgres also emits `gin`, `gist`, `brin`, `hash`, and `bloom`. SQLite allows expression keys and partial `WHERE`, but not those access methods. MySQL/MariaDB allow `USING HASH`, `using("fulltext")` (`CREATE FULLTEXT INDEX`, which `searchTs` needs), and functional `(expr)` keys. They reject GIN/GiST/BRIN/bloom and partial `WHERE`.
+
+`unique()` cannot use `gin` / `gist` / `brin` / `bloom` / `fulltext`. Expression unique indexes are not `findUnique` / `upsert` targets.
+
+Bloom indexes (Postgres only) are tuned with `.with({ length, cols })`: `cols` maps positionally to the index keys (`col1`, `col2`, …) so its length must match the key count; omit `.with()` for server defaults. Using a bloom index automatically adds the `bloom` extension to the manifest (emitted as `CREATE EXTENSION IF NOT EXISTS "bloom"`).
+
+### Partial indexes
+
+```ts
+(t) => [
+  t.index(t.title).where({ published: true }),
+  t.unique(t.email).where({ deleted: false }),
+  // Full predicate syntax, like query `where`:
+  t.unique(t.email).where({
+    OR: [{ status: "banned" }, { status: "suspended" }],
+  }),
+  t.unique(t.slug).where({
+    AND: [{ deletedAt: { isNull: true } }, { score: { gt: 10 } }],
+    NOT: { status: "trial" },
+  }),
+],
+```
+
+Use `t.index` / `t.unique` or the top-level `index()` / `unique()` with `t.col` keys — in both cases the `where` predicate is typed: keys, scalar values, and operators autocomplete from the table's columns. Raw-string keys (`unique("email")`) still accept `.where()` with an untyped predicate.
+
+Flat equality (`{ published: true }`, `null` → `IS NULL`) plus `AND` / `OR` / `NOT` combinators and per-column operators: `equals`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `isNull`, `isNotNull`, `contains`, `startsWith`, `endsWith`, `search`, and `mode: "insensitive"` on string operators. Compiled to `WHERE "published" = true` (or `= 1` on SQLite). Partial uniques emit as `CREATE UNIQUE INDEX ... WHERE ...`, not table-level `UNIQUE (...)`. They are valid `findUnique` / `upsert` / `findOrCreate` targets: `where` uses the indexed columns, and the index predicate is applied automatically (`AND` on lookups, `ON CONFLICT (…) WHERE …` on Postgres and SQLite).
+
+## Column naming strategy
+
+```ts
+export const schema = defineSchema(
+  {
+    users: table({ emailAddress: text().notNull() }), // SQL: email_address
+    legacyUsers: table(
+      "legacy_users",
+      { emailAddress: text().notNull() },
+      { columnNaming: "camelCase" },
+    ),
+  },
+  { columnNaming: "snakeCase" },
+);
+```
+
+## Custom SQL column names (`.map()`)
+
+```ts
+emailAddress: text().notNull().map("email"),
+authorId: fk("users").as("author").map("author_ref"),
+```
+
+## Enum columns
+
+```ts
+status: enumType(["draft", "published", "archived"])
+  .notNull()
+  .default("draft"),
+```
+
+`datasource.enum` in config: `check` (default), `union`, or `native` (PostgreSQL `CREATE TYPE` / MySQL and MariaDB column `ENUM`).
+
+## PostgreSQL extensions
+
+```ts
+export const schema = defineSchema(
+  { /* tables */ },
+  { extensions: ["uuid-ossp", "pg_trgm"] },
+);
+```
+
+Column type plugins still register required extensions automatically.
+
+## Dialect type mapping
+
+Same DSL across all dialects; see [PostgreSQL](postgresql.md), [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md) for storage types and limitations.
+
+## Schema relations
+
+# Schema relations
+
+NeoORM models relations directly on your schema tables using `fk()`, table-level `foreignKey()`, and virtual `many()` columns. All targets reference **schema accessors**, never raw SQL table names.
+
+For reading relations with `with`, see [Eager loading & projection](loading.md). For writing nested relations, see [Nested writes](relations.md).
 
 ## Foreign keys
 
@@ -963,106 +691,6 @@ export const schema = defineSchema({
 });
 ```
 
-## Column checks
-
-Use `.check("sql expression")` for custom CHECK constraints, or the typed helpers below. Helpers compile to database CHECK constraints (and `VARCHAR(n)` for text length on Postgres). They are not runtime validators by themselves. With [`generate.zod`](zod.md), [`generate.typebox`](typebox.md), or [`generate.elysia`](elysia.md), the same helpers are copied into generated validation schemas at your API boundary.
-
-### Typed constraint helpers
-
-| Method | Column types | Postgres | SQLite |
-|--------|--------------|----------|--------|
-| `.maxLength(n)` / `text({ maxLength: n })` | `text` | `VARCHAR(n)` | `TEXT` + `CHECK (length(col) <= n)` |
-| `.minLength(n)` | `text`, `citext` | CHECK | CHECK |
-| `.notEmpty()` | `text`, `citext` | CHECK | CHECK |
-| `.email()` | `text`, `citext` | — | — |
-| `.url()` | `text`, `citext` | — | — |
-| `.min(n)` / `.max(n)` | `int`, `bigint`, `serial`, `decimal` | CHECK | CHECK |
-| `.positive()` | same numeric types | CHECK | CHECK |
-
-```ts
-email: text({ maxLength: 255 }).notNull().unique()
-title: text().notNull().minLength(1).maxLength(200)
-bio: text().notEmpty()
-handle: text().notNull().email()
-website: text().notNull().url()
-views: int().notNull().min(0)
-price: decimal({ precision: 10, scale: 2 }).notNull().positive()
-```
-
-`.email()` and `.url()` are validation-only: they do not emit a SQL CHECK. With [`generate.zod`](zod.md), [`generate.typebox`](typebox.md), or [`generate.elysia`](elysia.md), columns named `email` or ending in `Email` (`contactEmail`) become email-format strings, and columns named `url` or ending in `Url` (`avatarUrl`) become URL-format strings. You can also mark any `text` / `citext` column with `.email()` or `.url()`. Foreign keys follow the **referenced** column (`authorEmail` pointing at a uuid PK stays a uuid).
-
-`citext` length helpers use CHECK only (no `VARCHAR`). NULL still bypasses CHECK — pair `.notEmpty()` with `.notNull()` to reject empty strings.
-
-Custom `.check()` expressions are combined with helpers and enum `check` mode using AND. Prefer helpers over raw SQL so constraints use the mapped SQL column name after `.map()`.
-
-```ts
-price: decimal({ precision: 10, scale: 2 }).notNull().check("price >= 0"),
-```
-
-## Indexes and composite keys
-
-Single-column indexes: `.index()` on a column.
-
-Composite constraints use an **array** extras callback:
-
-```ts
-posts: table(
-  {
-    id: id(),
-    authorId: fk("users").notNull(),
-    title: text().notNull(),
-    views: int().notNull().default(0),
-  },
-  (t) => [unique(t.authorId, t.title), index(t.views)],
-),
-```
-
-Helpers: `unique(...cols)`, `index(...cols)`, `primaryKey(...cols)`, `expr("sql")`. `unique()` and `index()` support `.using()`, `.ops()`, `.with()` (bloom only), and `.where()` for partial indexes.
-
-### Index methods and expressions
-
-```ts
-(t) => [
-  index(t.tags).using("gin"),
-  index(t.metadata).using("gin").ops("jsonb_path_ops"),
-  index(t.location).using("gist"),
-  index(t.createdAt).using("brin"),
-  index(t.a, t.b).using("bloom").with({ length: 80, cols: [2, 2] }),
-  unique(expr("lower(email)")),
-  index(t.authorId, expr("date_trunc('day', created_at)")),
-],
-```
-
-Default method is btree (`USING btree` is omitted in SQL). Postgres also emits `gin`, `gist`, `brin`, `hash`, and `bloom`. SQLite allows expression keys and partial `WHERE`, but not those access methods. MySQL/MariaDB allow `USING HASH` and functional `(expr)` keys; they reject GIN/GiST/BRIN/bloom and partial `WHERE`.
-
-`unique()` cannot use `gin` / `gist` / `brin` / `bloom`. Expression unique indexes are not `findUnique` / `upsert` targets.
-
-Bloom indexes (Postgres only) are tuned with `.with({ length, cols })`: `cols` maps positionally to the index keys (`col1`, `col2`, …) so its length must match the key count; omit `.with()` for server defaults. Using a bloom index automatically adds the `bloom` extension to the manifest (emitted as `CREATE EXTENSION IF NOT EXISTS "bloom"`).
-
-### Partial indexes
-
-```ts
-(t) => [
-  t.index(t.title).where({ published: true }),
-  t.unique(t.email).where({ deleted: false }),
-  // Full predicate syntax, like query `where`:
-  t.unique(t.email).where({
-    OR: [{ status: "banned" }, { status: "suspended" }],
-  }),
-  t.unique(t.slug).where({
-    AND: [{ deletedAt: { isNull: true } }, { score: { gt: 10 } }],
-    NOT: { status: "trial" },
-  }),
-],
-```
-
-Use `t.index` / `t.unique` or the top-level `index()` / `unique()` with
-`t.col` keys — in both cases the `where` predicate is typed: keys, scalar
-values, and operators autocomplete from the table's columns. Raw-string keys
-(`unique("email")`) still accept `.where()` with an untyped predicate.
-
-Flat equality (`{ published: true }`, `null` → `IS NULL`) plus `AND` / `OR` / `NOT` combinators and per-column operators: `equals`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `isNull`, `isNotNull`, `contains`, `startsWith`, `endsWith`, `search`, and `mode: "insensitive"` on string operators. Compiled to `WHERE "published" = true` (or `= 1` on SQLite). Partial uniques emit as `CREATE UNIQUE INDEX ... WHERE ...`, not table-level `UNIQUE (...)`. They are valid `findUnique` / `upsert` / `findOrCreate` targets: `where` uses the indexed columns, and the index predicate is applied automatically (`AND` on lookups, `ON CONFLICT (…) WHERE …` on Postgres and SQLite).
-
 ## Many-to-many
 
 Declare a virtual column on the source table:
@@ -1101,55 +729,1433 @@ postTags: table("post_tags", {
 
 Virtual M2M columns are relations only — they appear in `with`, relation filters, and relation writes, not in scalar `select`/`where`/`create` data.
 
-## Column naming strategy
+## Plugins
+
+# Plugins
+
+## Built-in `id()` and `timestamps()`
 
 ```ts
-export const schema = defineSchema(
-  {
-    users: table({ emailAddress: text().notNull() }), // SQL: email_address
-    legacyUsers: table(
-      "legacy_users",
-      { emailAddress: text().notNull() },
-      { columnNaming: "camelCase" },
-    ),
+import { defineSchema, id, table, timestamps, uuid } from "neoorm/schema";
+
+export const schema = defineSchema({
+  users: table({
+    id: uuid().primary(),
+    ...timestamps(),
+  }),
+  posts: table({
+    id: id(), // TEXT PK with {prefix}_{uuid}
+    title: text().notNull(),
+  }),
+});
+```
+
+## PostGIS
+
+```ts
+import "neoorm/plugins/postgis";
+import { geometry, point } from "neoorm/plugins/postgis";
+
+places: table({
+  id: uuid().primary(),
+  location: geometry({ subtype: "Point", srid: 4326 }).notNull(),
+  boundary: point({ srid: 4326 }),
+}),
+```
+
+`srid` requires a whitelisted `subtype`. PostGIS typmod is `geometry(Point,4326)`, not `geometry(4326)`. Use `subtype: "Geometry"` to fix SRID without constraining the type. Allowed subtypes include `Point`, `LineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`, and `Geometry`, optionally with `Z`, `M`, or `ZM` (e.g. `PointZ`).
+
+Spatial `where` operators: `intersects`, `within`, `dWithin`. Importing `neoorm/plugins/postgis` merges those keys into `WhereInput` for spatial columns.
+
+## Citext
+
+```ts
+import { citext, table } from "neoorm/schema";
+
+users: table({
+  email: citext().notNull().unique(),
+}),
+```
+
+## Custom plugins
+
+See the plugin registry source for `ColumnTypePlugin` and `NeoOrmPlugin` interfaces.
+
+Column types may implement `columnValidation(col)` returning a validator-neutral IR node (`{ kind: "string" }`, `{ kind: "enum", values }`, GeoJSON `object` / `union`, and so on). Zod, TypeBox, and Elysia codegen print that IR. Omit the hook to fall back to `unknown`.
+
+To type `where` operators, augment `PluginColumnWhereOperators` on `neoorm/schema` with your column kind:
+
+```ts
+declare module "neoorm/schema" {
+  interface PluginColumnWhereOperators {
+    myKind: { overlaps?: string };
+  }
+}
+```
+
+`registerPlugin` records the module that called it. Generate writes those specifiers on the manifest and the generated client imports them before `createNeoOrmClient`. Operator, select, write, and serialize hooks are then registered when the client loads.
+
+## Queries
+
+# Queries
+
+Every table in your schema generates a typed repository on `db` (`db.users`, `db.posts`, …). This page covers core CRUD operations. For deeper query features, see [Filters & aggregates](filters.md), [Eager loading & projection](loading.md), [Nested writes](relations.md), and [Raw SQL & logging](raw-sql.md).
+
+## Find
+
+```ts
+// By ID (scalar primary key — pass a string)
+const user = await db.users.findById(id);
+
+// By composite primary key — pass an object with all PK columns
+const item = await db.items.findById({ tenantId: "t1", itemCode: "c1" });
+
+// First match (null if not found)
+const user = await db.users.findFirst({ where: { email: "a@b.com" } });
+
+// All matching
+const users = await db.users.findMany({
+  where: { published: true },
+  take: 20,
+  skip: 40,
+});
+
+// First match after skip, or with DISTINCT ON (null if not found)
+await db.users.findFirst({ orderBy: { email: "asc" }, skip: 1 });
+await db.users.findFirst({
+  distinct: ["email"],
+  orderBy: { email: "asc" },
+});
+
+// Unique constraint lookup
+const user = await db.users.findUnique({ where: { slug: "hello" } });
+```
+
+Unique `where` (`findUnique`, `upsert`, `findOrCreate`) is scalar equality per unique field — `{ email: "a@b.com" }`, not a filter. `{ equals: value }` is accepted and unwrapped to the scalar. Other operators (`contains`, `in`, `mode: "insensitive"`) throw `unique_where_invalid`. Partial unique indexes are valid targets: pass the indexed columns; the index `WHERE` is applied automatically so the lookup stays unique. Singular `update`/`delete` start from the same unique identification but additionally accept extra filter fields, which are `AND`'d onto the statement (see below).
+
+## Create
+
+```ts
+const created = await db.users.create({ data: { email: "a@b.com" } });
+created.id; // primary key is always returned
+
+// Pass returnCreated: true to get the full row (defaults, timestamps, …)
+const user = await db.users.create({
+  data: { email: "a@b.com" },
+  returnCreated: true,
+});
+
+// `with` also returns the full row (plus relations)
+const post = await db.posts.create({
+  data: { title: "Hello", body: "…", authorId: user.id },
+  with: { author: true },
+});
+
+// Bulk insert (returns count)
+const count = await db.users.createMany({
+  data: [{ email: "a@b.com" }, { email: "b@b.com" }],
+});
+
+// Skip unique / primary-key conflicts (`ON CONFLICT DO NOTHING`).
+// Does not ignore CHECK or foreign-key violations.
+const skipped = await db.users.createMany({
+  data: [{ email: "a@b.com" }, { email: "a@b.com" }],
+  skipDuplicates: true,
+});
+
+// Bulk insert with returned rows (serial IDs, UUIDs, defaults materialized)
+const users = await db.users.createManyAndReturn({
+  data: [{ email: "a@b.com" }, { email: "b@b.com" }],
+  skipDuplicates: true,
+});
+```
+
+On MySQL (no `RETURNING`), serial-PK batches are hydrated with a follow-up re-select so DB-side defaults come back too; MariaDB uses `RETURNING` directly. With `skipDuplicates`, that re-select covers only the rows this statement inserted: serial keys from `LAST_INSERT_ID()` for the inserted count, and client-supplied primary keys that were not already in the table.
+
+Unknown keys in `data` fail at compile time (`unknown_column`), same as `where`.
+
+## Update
+
+Singular `update` requires a unique `where` (primary key, `@unique` column, composite unique index, or partial unique index). Extra filter fields are allowed and compiled as additional `AND` predicates, so conditional single-row writes stay atomic — if the extras do not match, the update touches 0 rows and returns `null`. Use `updateMany` when there is no unique identifier.
+
+```ts
+// Revoke a session only if it is still unrevoked (one statement)
+await db.sessions.update({
+  where: { token, revokedAt: { isNull: true } },
+  data: { revokedAt: new Date() },
+});
+```
+
+```ts
+// Returns {} on success, null if no row matched
+const updated = await db.users.update({
+  where: { id: userId },
+  data: { email: "new@b.com" },
+});
+
+// Pass returnUpdated: true to get the updated row back
+const user = await db.users.update({
+  where: { id: userId },
+  data: { email: "new@b.com" },
+  returnUpdated: true,
+});
+
+// By ID (scalar PK — string; composite PK — object)
+const user = await db.users.updateById(id, { data: { name: "New" } });
+const item = await db.items.updateById(
+  { tenantId: "t1", itemCode: "c1" },
+  { data: { name: "Updated" } },
+);
+
+// Multiple records
+const count = await db.users.updateMany({
+  where: { email: { contains: "@old" } },
+  data: { status: "archived" },
+});
+
+const updated = await db.users.updateManyAndReturn({
+  where: { email: { contains: "@old" } },
+  data: { status: "archived" },
+});
+
+const post = await db.posts.update({
+  where: { id: postId },
+  data: { title: "New" },
+  with: { author: true }, // full row plus relations; no returnUpdated needed
+});
+```
+
+Numeric columns (`int`, `serial`, `decimal`, `bigint`) also accept `{ increment }`, `{ decrement }`, `{ multiply }`, and `{ set }`. These compile to `col = col ±/* $n` so concurrent updates do not clobber each other. `{ set: value }` is the same assignment as a plain value. `NULL + 1` stays SQL NULL.
+
+```ts
+await db.posts.update({
+  where: { id: postId },
+  data: { views: { increment: 1 } },
+});
+
+await db.posts.updateMany({
+  where: { published: true },
+  data: { views: { multiply: 2 } },
+});
+```
+
+On dialects without `RETURNING` (MySQL; MariaDB for updates), `returnUpdated` / `updateManyAndReturn` re-select the rows after writing: by primary key when the table has one (composite keys included), otherwise by the original predicate. PK-less re-selects return currently-matching rows, so if `data` changed a filtered column the result may differ from the pre-update set.
+
+Top-level to-one relation filters in `updateMany` compile to `UPDATE..JOIN` on MySQL/MariaDB (automatic) instead of `EXISTS` subqueries; pass `useJoin: true` for the `UPDATE..FROM` form on PostgreSQL (`useJoin: false` forces `EXISTS`). To-many (`some`/`every`/`none`), M2M, and nested filters always use `EXISTS`. SQLite has no join form — `useJoin: true` fails there.
+
+## Delete
+
+Singular `delete` requires a unique `where`. Like `update`, it accepts extra filter fields that are `AND`'d onto the statement — a miss deletes 0 rows and returns `null`. Use `deleteMany` for bulk deletes.
+
+```ts
+// Returns {} on success, null if no row matched
+await db.users.delete({ where: { id: userId } });
+
+// Pass returnDeleted: true to get the deleted row back
+const deleted = await db.users.delete({
+  where: { id: userId },
+  returnDeleted: true,
+});
+
+// `with` also returns the full row (plus relations), even without returnDeleted
+const post = await db.posts.delete({
+  where: { id: postId },
+  with: { author: true },
+});
+
+// Scalar PK — pass a string
+await db.users.deleteById(userId);
+
+// Composite PK — pass an object
+await db.items.deleteById({ tenantId: "t1", itemCode: "c1" });
+
+const count = await db.users.deleteMany({
+  where: { email: { contains: "@spam" } },
+});
+
+const deletedRows = await db.users.deleteManyAndReturn({
+  where: { email: { contains: "@spam" } },
+});
+```
+
+## Upsert
+
+```ts
+await db.users.upsert({
+  where: { email: "a@b.com" },
+  create: { email: "a@b.com", name: "A" },
+  update: { name: "A" },
+});
+```
+
+## Find or create
+
+Atomically insert a row or return an existing one when a unique constraint matches. Unlike `upsert`, existing rows are never updated.
+
+`where` must identify a unique constraint (same rules as `findUnique` and `upsert`).
+
+Postgres issues `INSERT … ON CONFLICT DO UPDATE` with a no-op assignment so `RETURNING` always includes the row — including when a concurrent session already inserted it. `created` is `(xmax = 0)` (inserted vs existing). A no-op update can fire `UPDATE` triggers; column values are not changed.
+
+Under `SERIALIZABLE` (and sometimes `REPEATABLE READ`), a concurrent insert can still abort the transaction with a serialization failure. Retry the whole `$transaction`. SQLite, MySQL, and MariaDB use find-then-insert and retry the find after a unique violation.
+
+```ts
+const { record, created } = await db.tags.findOrCreate({
+  where: { slug: "orm" },
+  create: { slug: "orm", name: "ORM" },
+});
+// created: true if a new row was inserted, false if an existing row was returned
+```
+
+## Filters & aggregates
+
+# Filters & aggregates
+
+Filter rows with typed column and relation operators, paginate feeds with offset or keyset cursors, and compute `count`, `exists`, `aggregate`, and `groupBy` summaries.
+
+## Where clauses
+
+### Column filters
+
+Equality shorthand and explicit operators:
+
+```ts
+await db.posts.findMany({ where: { published: true } });
+
+await db.posts.findFirst({
+  where: {
+    title: { contains: "ORM" },
+    views: { gte: 100 },
+    id: { in: ["post_1", "post_2"] },
   },
-  { columnNaming: "snakeCase" },
-);
+});
 ```
 
-## Custom SQL column names (`.map()`)
+Unknown column names and operators fail at compile time (`unknown_column`, with “did you mean” hints). JSON columns may still use a plain object as equality (`{ metadata: { featured: true } }`).
+
+Operator bags are named filter interfaces (`StringFilter`, `ComparableFilter`, `JsonFilter` — also exported from `neoorm/schema`), so a wrong operator points at the filter instead of dumping the whole input type:
 
 ```ts
-emailAddress: text().notNull().map("email"),
-authorId: fk("users").as("author").map("author_ref"),
+// error TS2353: 'contains' does not exist in type 'ComparableFilter<string>'.
+await db.posts.findMany({ where: { price: { contains: "9" } } });
 ```
 
-## Enum columns
+| Type | Operators |
+|------|-----------|
+| String | `equals`, `contains`, `startsWith`, `endsWith`, `search`, `searchTs`, `in`, `notIn`, `mode` |
+| Numeric / Date | `equals`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn` |
+| JSON | `jsonContains`, `hasKey`, `hasAnyKeys`, `hasAllKeys`, `path` |
+| Array (`textArray`, `intArray`, `uuidArray`, `enumArray`) | `equals`, `has`, `hasEvery`, `hasSome` |
+| PostGIS (`geometry`, `geography`, `point`) | `intersects`, `within`, `dWithin` |
+| All nullable | `isNull`, `isNotNull` |
+
+`contains`, `startsWith`, `endsWith`, and `equals` compile to `LIKE` / `=`. Pass sibling `mode: "insensitive"` for case-folding (`ILIKE` on Postgres, `LOWER(col) LIKE LOWER($n)` on SQLite/MySQL/MariaDB). SQLite `LIKE` is ASCII case-insensitive even in default mode. `%` and `_` in the search string are matched literally (`ESCAPE '\'` on Postgres/SQLite, `ESCAPE '\\'` on MySQL/MariaDB).
+
+`search` is POSIX regex on PostgreSQL (`~`, or `~*` with `mode: "insensitive"`), `REGEXP_LIKE` on MySQL 8, `REGEXP` on MariaDB, and JavaScript `RegExp` (`REGEXP` / `regexp_i`) on SQLite.
+
+`searchTs` is full-text search: `to_tsvector(...) @@ plainto_tsquery(...)` on PostgreSQL, `MATCH ... AGAINST (... IN NATURAL LANGUAGE MODE)` on MySQL/MariaDB, and unsupported on SQLite (it fails at query-build time — SQLite FTS5 needs virtual tables). It is only valid on `text`, `citext`, and `tsvector()` (no `to_tsvector` wrapper). `uuid`, `date`, `enum`, and `money` do not accept it. On MySQL and MariaDB, `MATCH ... AGAINST` needs `index(...).using("fulltext")`.
 
 ```ts
-status: enumType(["draft", "published", "archived"])
-  .notNull()
-  .default("draft"),
+await db.posts.findMany({
+  where: { title: { searchTs: "orm tutorial" } },
+});
+
+await db.posts.findMany({
+  where: {
+    title: {
+      searchTs: { query: "orm tutorial", language: "german", parser: "phrase" },
+    },
+  },
+});
 ```
 
-`datasource.enum` in config: `check` (default), `union`, or `native` (PostgreSQL `CREATE TYPE` / MySQL and MariaDB column `ENUM`).
+`parser` is `plain` (`plainto_tsquery`, the default), `phrase` (`phraseto_tsquery`), or `websearch` (`websearch_to_tsquery`). `language` defaults to `english` and must match `/^[a-z_]+$/` since it is interpolated as the `regconfig`. On MySQL/MariaDB the `language` and `parser` options are accepted but ignored.
 
-## PostgreSQL extensions
+JSON operators on PostgreSQL use `@>`, `?`, and `#>` / `#>>`. On SQLite they compile to `json_patch` (object containment), `json_each` (key existence), and `json_extract` (path). On MySQL and MariaDB they compile to `JSON_CONTAINS`, `JSON_CONTAINS_PATH`, and `JSON_EXTRACT`.
+
+Array columns use `has` for one element, `hasEvery` when every value must be present, and `hasSome` when any value is enough. On PostgreSQL those are `$n = ANY(col)`, `col @> $n`, and `col && $n`. On SQLite they use `json_each`. On MySQL and MariaDB they use `JSON_CONTAINS` and `JSON_OVERLAPS`. Arrays are stored as JSON outside PostgreSQL.
 
 ```ts
-export const schema = defineSchema(
-  { /* tables */ },
-  { extensions: ["uuid-ossp", "pg_trgm"] },
-);
+await db.posts.findMany({
+  where: { title: { contains: "orm", mode: "insensitive" } },
+});
+
+await db.users.findMany({
+  where: { email: { equals: "Ada@Example.com", mode: "insensitive" } },
+});
+
+await db.posts.findMany({
+  where: { title: { search: "^Neo", mode: "insensitive" } },
+});
 ```
 
-Column type plugins still register required extensions automatically.
+### Logical combinators
 
-## SQLite type mapping
+```ts
+await db.users.findMany({
+  where: {
+    OR: [
+      { email: { contains: "@example.com" } },
+      { email: { contains: "@test.com" } },
+    ],
+    NOT: { name: { isNull: true } },
+    createdAt: { gte: new Date("2025-01-01") },
+  },
+});
+```
 
-Same DSL; see [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md) for storage types and limitations.
+Empty `OR: []` matches no rows. Empty `AND: []` matches every row. Empty `in: []` is false; `{ OR: [{ id: { in: [] } }, { name: "Ada" }] }` still matches the other branch.
+
+### Relation filters
+
+```ts
+// users who have at least one published post
+await db.users.findMany({
+  where: { posts: { some: { published: true } } },
+});
+
+// users with at least five published posts
+await db.users.findMany({
+  where: { posts: { _count: { gte: 5, where: { published: true } } } },
+});
+
+// posts whose author has a verified email
+await db.posts.findMany({
+  where: { author: { email: { contains: "@" } } },
+});
+
+// posts tagged "orm" (many-to-many via junction table)
+await db.posts.findMany({
+  where: { tags: { some: { slug: "orm" } } },
+});
+```
+
+| Pattern | Use for |
+|---------|---------|
+| `authorId: "user_1"` | Filter by FK column value |
+| `author: { email: "a@b.c" }` | Filter by related record (to-one) |
+| `posts: { some: { ... } }` | At least one related record matches (to-many) |
+| `posts: { every: { ... } }` | All related records match (to-many). Compiled as `NOT EXISTS` of related rows that fail the nested filter. |
+| `posts: { none: { ... } }` | No related records match (to-many) |
+| `posts: { _count: { gte: 5, where: { ... } } }` | Related-row count matches. `where` is optional. `equals`, `gt`, `gte`, `lt`, and `lte` can be combined. |
+
+`some`, `every`, and `none` compile to SQL `EXISTS` subqueries. `_count` compiles to a scalar `COUNT` subquery. Both work with `findMany`, `count`, `updateMany`, and `deleteMany` without duplicate rows.
+
+### JSON and decimal filters
+
+```ts
+// jsonb — partial / subset match (`@>` on PostgreSQL, `json_patch` on SQLite)
+await db.posts.findMany({
+  where: { metadata: { jsonContains: { featured: true } } },
+});
+
+// jsonb — key existence and path filters
+await db.posts.findMany({
+  where: {
+    metadata: {
+      hasKey: "featured",
+      hasAnyKeys: ["category", "tags"],
+      path: { segments: ["category"], equals: "engineering" },
+    },
+  },
+});
+
+// decimal — compare as strings
+await db.posts.findMany({
+  where: { price: { gte: "9.99", lte: "49.99" } },
+});
+```
+
+### `distinct`
+
+PostgreSQL `DISTINCT ON` — `orderBy` must lead with the same columns (key order is the ORDER BY prefix):
+
+```ts
+await db.users.findMany({
+  distinct: ["email"],
+  orderBy: { email: "asc" },
+});
+```
+
+Not supported on MySQL or MariaDB (`DISTINCT ON` is PostgreSQL-only; SQLite emulates it with `ROW_NUMBER()`). Use `groupBy({ by: [...] })` or a raw `db.sql` query instead.
+
+## Offset pagination
+
+Page numbers, admin tables, and **Paginated Read** benchmarks should use `findMany({ take, skip, orderBy })`. That path is `LIMIT`/`OFFSET` on the same cached SELECT as find-all (no extra row, no cursor encoding).
+
+```ts
+const page = await db.posts.findMany({
+  orderBy: { id: "asc" },
+  take: 20,
+  skip: 40,
+});
+```
+
+Do not use `paginate` for that comparison: `paginate` is keyset pagination (`take + 1`, cursors, `hasMore`).
+
+Nullable `orderBy` columns on `findMany` and `findFirst` use the same placement as `paginate`: `asc` is `NULLS LAST` and `desc` is `NULLS FIRST`. MySQL and MariaDB write that as `(col IS NULL)` before the column, because they reject a `NULLS` clause.
+
+## Cursor pagination
+
+For feeds, infinite scroll, and large tables, use `paginate` instead of `take`/`skip`. It uses **keyset pagination** on your `orderBy` columns plus the table primary key as a stable tiebreaker.
+
+```ts
+let cursor: { createdAt: Date; id: string } | null = null;
+
+for (;;) {
+  const page = await db.posts.paginate({
+    where: { published: true },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    ...(cursor ? { after: cursor } : {}),
+    with: { author: true },
+  });
+
+  for (const post of page.items) { /* render */ }
+
+  if (!page.hasMore) break;
+  cursor = page.nextCursor;
+}
+```
+
+- `orderBy` is required; scalar `id` is appended automatically when omitted. Columns may use different directions. Nullable sort columns use the same placement as `findMany` and `findFirst`: `asc` is `NULLS LAST`, `desc` is `NULLS FIRST`.
+- `select`, `omit`, and `includeHidden` work like `findMany`. Cursor fields used by `orderBy` stay in the SQL (and in `nextCursor` / `prevCursor`) even when omitted from `items`.
+- `take` is the page size; `hasMore` / `hasPrevious` use a `take + 1` probe in the query direction. A `before` page also probes once forward so `hasMore` is not assumed true. After an `after` page, `hasPrevious` is true because `after` was passed.
+- `after` is a typed cursor (`nextCursor` from the previous page). `before` walks the other way (`prevCursor`).
+- `after` and `before` can be combined as exclusive window bounds; pass both on every windowed call.
+- For HTTP APIs, encode cursors with `encodeCursor` / `decodeCursor` from `neoorm`.
+- On feed tables, add a composite index on the sort columns.
+
+Walk backward (e.g. “load newer” on a descending feed):
+
+```ts
+const newer = await db.posts.paginate({
+  where: { published: true },
+  orderBy: { createdAt: "desc" },
+  take: 20,
+  before: page.prevCursor,
+});
+```
+
+## Aggregates
+
+### Relation counts in `with`
+
+```ts
+const users = await db.users.findMany({
+  with: {
+    _count: { posts: true },
+    profile: true,
+  },
+});
+// users[0]._count.posts === number
+```
+
+Optional per-relation filter: `_count: { posts: { where: { published: true } } }`.
+
+### Table-level `aggregate()`
+
+```ts
+const stats = await db.posts.aggregate({
+  where: { published: true },
+  _count: { _all: true, authorId: true },
+  _avg: { views: true },
+});
+// { _count: { _all: number, authorId: number }, _avg: { views: number | null } }
+```
+
+`_count: true` is still `COUNT(*)` and returns `_count: number`. A field map uses `COUNT(col)` (nulls are skipped) — not `DISTINCT`.
+
+Single-table grouped stats use `groupBy()`. Cross-table dashboards still use `db.sql` (same compiler as `neoorm/sql`) or `sqlBuilder` composed into `db.sql`. See [Raw SQL & logging](raw-sql.md).
+
+### `groupBy()`
+
+```ts
+const byAuthor = await db.posts.groupBy({
+  by: ["authorId"],
+  where: { published: true },
+  _count: { _all: true, authorId: true },
+  _avg: { views: true },
+  having: { _count: { _all: { gte: 5 }, authorId: { gt: 0 } } },
+  orderBy: { _count: { _all: "desc" } },
+  take: 10,
+});
+// { authorId: string, _count: { _all: number, authorId: number }, _avg: { views: number | null } }[]
+```
+
+Star `_count: true` still works with `having: { _count: { gte: 5 } }` and `orderBy: { _count: "desc" }`.
+
+`where` filters rows before grouping. `having` filters groups (aggregates only). `by` alone lists distinct groups — useful when you need grouped aggregates rather than `findMany({ distinct })`.
+
+## Count
+
+```ts
+const total = await db.users.count({ where: { active: true } });
+const uniqueEmails = await db.users.count({ distinct: "email" });
+const fieldCounts = await db.users.count({
+  select: { _all: true, email: true },
+});
+// { _all: number, email: number }
+
+const taken = await db.users.exists({ where: { email: "a@b.com" } });
+```
+
+`count()` returns a number unless `select` is set. `distinct` is `COUNT(DISTINCT col)` on one column and cannot be combined with `select`. Field `select` / `_count` maps are non-null `COUNT(col)`, not distinct.
+
+`exists()` runs `SELECT 1 … LIMIT 1` and returns a boolean. Use `count()` when you need the actual number of matches.
+
+## Eager loading & projection
+
+# Eager loading & projection
+
+Load related records in minimal SQL round-trips with `with`, narrow returned columns with `select` or `omit`, and keep sensitive fields out of API responses with `.hidden()` and `.strip()`.
+
+## Eager loading with `with`
+
+Relations are eagerly loaded in `findMany`, `findFirst`, and `findById` via the `with` option.
+
+### Strategy
+
+NeoORM uses a relation-loading planner that picks the fewest round-trips per `with` tree:
+
+- **LEFT JOIN** — to-one relations where the parent table owns the foreign key are resolved in the main query. No additional round-trips.
+- **JOIN + `json_agg`** — a single inverse has-many include may use one collection `LEFT JOIN` with `GROUP BY`. A second collection is a correlated subquery so sizes N and M do not become N×M rows.
+- **Correlated `json_agg` subquery** — inverse has-many relations (and simple linear nested chains) are embedded in the main `SELECT` as correlated subqueries. Multiple top-level relations can be inlined in the same query alongside JOINs.
+- **Inline `COUNT` subquery** — simple `_count` on has-many relations is embedded in the main `SELECT`. At most one `_count` collection uses a `LEFT JOIN`; additional counts are correlated `COUNT(*)` subqueries.
+- **Batch query** — many-to-many, nested `with` on to-one, sibling-heavy trees, and other complex shapes fall back to batched `WHERE IN (...)` queries (one per relation level). Sibling batch queries at the same level run in parallel. Nested `take`/`skip` on those batches apply **per parent** (window ranking), not to the whole `IN` list.
+
+Typical query counts:
+
+- `with: { author: true }` → **1** query (JOIN)
+- `with: { posts: true }` → **1** query (`json_agg` subquery)
+- `with: { author: true, comments: true }` → **1** query (JOIN + `json_agg`)
+- `with: { posts: { with: { comments: { with: { author: true } } } } }` on a linear chain → **1** query (nested `json_agg`)
+- M2M or sibling nested relations → **1 + batch levels** (parallel per level)
+
+```ts
+// Single query — author via LEFT JOIN
+const posts = await db.posts.findMany({ with: { author: true } });
+
+// Last 5 published comments per post
+const posts = await db.posts.findMany({
+  with: {
+    comments: {
+      where: { published: true },
+      orderBy: { createdAt: "desc" },
+      take: 5,
+    },
+  },
+});
+
+// Single query — author via JOIN, comments via correlated json_agg
+const posts = await db.posts.findMany({
+  with: { author: true, comments: { with: { author: true } } },
+});
+```
+
+To-one includes with `where` load as a batch query: the relation is the matching row, or `null`.
+
+## Selective return types
+
+Root `select` and `omit` project the parent row. Relation shapes still come from `with` (including nested `select`). `select` and `omit` cannot be used together.
+
+```ts
+const users = await db.users.findMany({
+  select: { id: true, email: true },
+  with: { posts: { select: { title: true } } },
+});
+// { id, email, posts: Array<{ title }> }
+
+const publicUsers = await db.users.findMany({
+  omit: { createdAt: true, updatedAt: true },
+});
+```
+
+Nested relation `select` also narrows the TypeScript return type:
+
+```ts
+const users = await db.users.findMany({
+  with: { posts: { select: { title: true } } },
+});
+// users[0].posts[0].title is string; .body is excluded from the type
+```
+
+## Sensitive columns (`.hidden()`) and API responses (`strip`)
+
+Mark sensitive columns in the schema with `.hidden()`:
+
+```ts
+password: text().notNull().hidden(),
+```
+
+By default, queries **omit** hidden columns from the result (root table and nested `with` includes). Pass `includeHidden: true` when the app needs them (for example password verification on login):
+
+```ts
+const user = await db.users.findFirst({
+  where: { email: input.email },
+  includeHidden: true,
+});
+```
+
+Nested includes follow the same rule:
+
+```ts
+const posts = await db.posts.findMany({
+  with: { author: true }, // author.password omitted
+});
+
+const posts = await db.posts.findMany({
+  with: { author: { includeHidden: true } },
+});
+```
+
+You can still use `select` to fetch a subset that includes hidden columns. Use query `omit` to skip non-hidden columns you do not want fetched. Use `.strip()` when you fetched sensitive fields internally but want a safe object for the response:
+
+```ts
+const user = await db.users.findById(id, { includeHidden: true });
+if (!user) return null;
+return user.strip(); // plain object without password
+
+return user.strip({ refreshToken: true }); // hidden + extra column keys
+```
+
+`.strip()` is attached when the table has `.hidden()` columns (and on nested `with` rows that do). It is non-enumerable, recurses into nested relations, and returns a plain object (no `.strip` method) suitable for JSON responses.
+
+## Nested writes
+
+# Nested writes
+
+`create` and `update` accept nested relation writes alongside scalar fields. Relation-only updates are supported (no scalar `SET` required). Nested to-one `create` on `update` (and `create`) runs in the same transaction as the parent row so a failed parent write does not leave an orphan.
+
+## Supported operations
+
+| Relation kind | Operations |
+|---------------|------------|
+| **To-one** (outgoing FK) | `connect`, `connectOrCreate`, `create`, `disconnect` (nullable FK only) |
+| **One-to-many** (inverse) | `create`, `connect`, `disconnect`, `set`, `delete` |
+| **Many-to-many** | `connect`, `connectOrCreate`, `disconnect`, `set`, `delete` |
+
+`connect`, `set`, `disconnect`, and `delete` identify related rows by the **target table's primary key**: `{ id: ... }` or `{ userId: ... }` for a scalar PK, or an object with **every** PK column for a composite key. A single-column `fk()` still stores one referenced value; a composite `foreignKey()` extra assigns **each** local column from the matching target field (never a concatenated PK string). Loads, `_count`, `disconnect`, and `delete` compare each foreign-key column to the referenced parent column.
+
+A relation field must be a **pure write bag**: every key is one of those operations. Mixing a write op with extra fields (`{ create: { name: "A" }, foo: 1 }`), passing a scalar, or passing `{}` throws `invalid_nested_write` — the parent row is not written. To-one `connectOrCreate` cannot be mixed with `connect` or `create`.
+
+## Examples
+
+### To-one on update
+
+```ts
+await db.posts.update({
+  where: { id: postId },
+  data: {
+    author: { connect: { id: userId } },
+    // or create the author if missing:
+    // author: { connectOrCreate: { where: { email }, create: { email, password } } },
+  },
+});
+```
+
+Composite primary key:
+
+```ts
+await db.orders.update({
+  where: { id: orderId },
+  data: {
+    lines: { connect: [{ tenantId: "acme", lineNo: 1 }] },
+  },
+});
+```
+
+### Nested create on one-to-many
+
+```ts
+await db.posts.update({
+  where: { id: postId },
+  data: {
+    comments: {
+      create: [{ body: "Hi", author: { connect: { id: userId } } }],
+      connect: [{ id: commentId }],
+      disconnect: [{ id: oldCommentId }], // or `true` to unlink all
+      set: [{ id: commentId }],           // replace all links
+      delete: [{ id: commentId }],        // or `true` to delete all linked children
+    },
+  },
+});
+```
+
+### Many-to-many on create or update
+
+```ts
+await db.posts.update({
+  where: { id: postId },
+  data: {
+    tags: {
+      connect: [{ id: tagId }],
+      set: [{ id: tagId }],
+      connectOrCreate: [
+        { where: { slug: "orm" }, create: { slug: "orm", name: "ORM" } },
+      ],
+      delete: [{ id: tagId }],
+    },
+  },
+});
+```
+
+### Relation writes in updateMany
+
+`updateMany` applies scalar `SET` once, then nested writes per matched parent:
+
+```ts
+await db.posts.updateMany({
+  where: { published: true },
+  data: {
+    status: "archived",
+    tags: { connect: [{ id: tagId }] },
+  },
+});
+```
+
+## Operation order
+
+Within a single relation field, operations run in order: `delete` → `disconnect` → `set` → `connect` / `connectOrCreate` → `create`. `set` replaces the current links, then `connect` and `create` add to that list.
+
+## Transactions
+
+# Transactions
+
+## Interactive callback
+
+```ts
+await db.$transaction(async (tx) => {
+  const user = await tx.users.create({ data: { email: "a@b.com" } });
+  await tx.posts.create({
+    data: { title: "Hello", authorId: user.id },
+  });
+});
+```
+
+## Batch steps
+
+Sequential, one transaction:
+
+```ts
+const [user, post] = await db.$transaction([
+  (tx) => tx.users.create({ data: { email: "a@b.com" } }),
+  (tx) => tx.posts.create({ data: { title: "Hello" } }),
+]);
+```
+
+## Options
+
+```ts
+await db.$transaction(fn, {
+  isolationLevel: "Serializable", // ReadUncommitted | ReadCommitted | RepeatableRead | Serializable
+  readOnly: true,
+});
+```
+
+## Nested transactions
+
+Uses database savepoints on the same connection. A nested failure rolls back only that block; the outer transaction can continue. If that rollback succeeds but `RELEASE SAVEPOINT` fails, the savepoint is still open, so the outer transaction is aborted instead of committing. The nested block's original error is preserved.
+
+```ts
+await db.$transaction(async (tx) => {
+  await tx.users.create({ data: { email: "outer@example.com" } });
+
+  await tx.$transaction(async (nested) => {
+    await nested.posts.create({
+      data: { title: "Nested", body: "...", authorId: "user_1" },
+    });
+  }).catch(() => undefined);
+
+  // Outer writes are kept even if the nested block failed.
+});
+```
+
+Nested `$transaction` uses a savepoint on the same connection, not a new `BEGIN`. `readOnly` and `isolationLevel` are only valid on the outermost `$transaction`; passing them on a nested call throws.
+
+### SQLite
+
+SQLite has no `BEGIN READ ONLY` and no SQL isolation levels. Outer `$transaction` options map as follows:
+
+| Option | SQLite |
+|--------|--------|
+| `readOnly: true` | `PRAGMA query_only = ON` for the duration of the transaction (writes fail) |
+| `isolationLevel: "RepeatableRead"` or `"Serializable"` | `BEGIN IMMEDIATE` (reserved lock before the first statement) |
+| `isolationLevel: "ReadUncommitted"` or `"ReadCommitted"` | `BEGIN` (deferred; default) |
+| nested `$transaction` | `SAVEPOINT` — `readOnly` / `isolationLevel` are rejected |
+
+After the transaction commits or rolls back, `query_only` is turned off so later writes succeed.
+
+## Raw SQL & logging
+
+# Raw SQL & logging
+
+Drop down to parameterized SQL whenever a query needs CTEs, window functions, or custom reporting, and hook into query execution with `beforeQuery` / `afterQuery`.
+
+## Raw SQL
+
+`db.sql` and `import { sql } from "neoorm/sql"` share one compiler. Interpolate values, `sqlId("table")`, nested `sql\`...\`` fragments, or `sqlBuilder.compile()`. `sqlBuilder` covers select/join/where/group/order/limit with bound params; use `db.sql` for `HAVING` and other raw tails.
+
+```ts
+import { sql, sqlBuilder, sqlId } from "neoorm/sql";
+
+const ident = sqlId("users");
+const filter = sql`email = ${"a@b.com"}`;
+const rows = await db.sql`SELECT * FROM ${ident} WHERE ${filter}`;
+
+const grouped = sqlBuilder
+  .selectFrom("users")
+  .select(["id", "email"])
+  .where("email", "=", "a@b.com")
+  .orWhere(sql`role = ${"admin"}`)
+  .groupBy("id", "email")
+  .limit(10)
+  .compile();
+await db.sql`${grouped} HAVING count(*) > ${0}`;
+```
+
+`db.execute({ text, params })` runs already-compiled SQL. With PostgreSQL tenant `schema`, `db.sql` / `db.execute` qualify unqualified manifest table names (same as `db.sqlId("users")`). Already-qualified `schema.table` identifiers are unchanged.
+
+## Logging SQL
+
+Pass `beforeQuery` / `afterQuery` when creating the client. They run for repository methods and `db.sql` / `db.execute`, including queries inside `$transaction`. `BEGIN` / `COMMIT` / `SAVEPOINT` are not included.
+
+```ts
+const db = createNeoOrmClient(manifest, {
+  afterQuery: ({ sql, params, durationMs, error }) => {
+    if (error || durationMs > 100) {
+      console.warn({ sql, params, durationMs, error });
+    }
+  },
+});
+```
+
+## Common errors
+
+# Common errors
+
+NeoOrm surfaces structured errors with dialect-agnostic codes, optional subclasses for constraint violations, and fix suggestions. Catch them programmatically or read the CLI output after `neoorm generate` / query failures.
+
+## Error types
+
+- **`NeoOrmError`** — base class for all NeoOrm errors
+- **`NeoOrmSchemaError`** — schema compilation (`neoorm generate`) or migration failures
+- **`NeoOrmQueryError`** — query builder mistakes (compile phase) or database runtime failures
+- **Constraint subclasses** — `UniqueViolationError`, `ForeignKeyViolationError`, `NotNullViolationError`, `CheckViolationError`, `InvalidInputError`, `SchemaDriftError`
+- **`QueryCompileError`** — compile-time query builder mistakes (`phase: "compile"`)
+- **`NeoOrmDriverError`** — unclassified driver/SQL failures (`driver_error`)
+
+Every error exposes **`err.code`** (typed string) and **`err.context`** with `detail`, `suggestions`, and optional table/column metadata.
+
+```ts
+import {
+  UniqueViolationError,
+  ForeignKeyViolationError,
+  NeoOrmQueryError,
+  QueryErrorCode,
+  isUniqueViolation,
+} from "neoorm";
+
+try {
+  await db.users.create({ data: { email: "a@b.com" } });
+} catch (err) {
+  if (err instanceof UniqueViolationError) {
+    return { status: 409, column: err.context.columnTsName };
+  }
+  if (err instanceof ForeignKeyViolationError) {
+    return { status: 400 };
+  }
+  if (err instanceof NeoOrmQueryError) {
+    switch (err.code) {
+      case QueryErrorCode.not_null_violation:
+      case QueryErrorCode.invalid_input:
+        return { status: 400 };
+      default:
+        throw err;
+    }
+  }
+  throw err;
+}
+```
+
+Type guards (`isUniqueViolation`, `isQueryCompileError`, `isNeoOrmError`, …) are exported for bundle-boundary safety.
+
+## Query error codes
+
+Codes are **dialect-agnostic** — the same `unique_violation` code is used for PostgreSQL, SQLite, MySQL, and MariaDB.
+
+| Code | Subclass | Typical HTTP | When |
+|------|----------|--------------|------|
+| `unique_violation` | `UniqueViolationError` | 409 | Duplicate unique key |
+| `foreign_key_violation` | `ForeignKeyViolationError` | 400 | Missing parent row |
+| `not_null_violation` | `NotNullViolationError` | 400 | Required column null |
+| `check_violation` | `CheckViolationError` | 400 | Check/enum rejected |
+| `invalid_input` | `InvalidInputError` | 400 | Type mismatch (PG `22P02`) |
+| `relation_not_found` | `SchemaDriftError` | 500 | Table missing (PG `42P01`) |
+| `column_not_found` | `SchemaDriftError` | 500 | Column missing (PG `42703`) |
+| `empty_returning` | — | 500 | INSERT … RETURNING returned no row |
+| `connection_error` | — | 503 | `$connect` failed |
+| `driver_error` | `NeoOrmDriverError` | 500 | Unclassified driver/SQL failure |
+| `unknown_table` | `QueryCompileError` | 400 | Bad table accessor |
+| `unknown_column` | `QueryCompileError` | 400 | Bad column in where/select/omit/groupBy |
+| `unknown_relation` | `QueryCompileError` | 400 | Bad relation name on `with` or nested writes |
+| `invalid_args` | `QueryCompileError` | 400 | Unsupported where/having operator |
+| `invalid_nested_write` | `QueryCompileError` | 400 | Relation field is not a pure nested write bag |
+| `invalid_cursor` | `QueryCompileError` | 400 | Malformed or mismatched pagination cursor |
+| `unique_where_invalid` | `QueryCompileError` | 400 | unique where is not unique, or uses filter operators |
+| `where_required` | `QueryCompileError` | 400 | update/delete missing where |
+| `missing_primary_key` | `QueryCompileError` | 400 | Table or RETURNING row is missing a primary key |
+| `unsupported_operation` | `QueryCompileError` | 400 | Operator not supported on this dialect (e.g. SQLite `search`) |
+
+PostgreSQL SQLSTATE is preserved on `err.context.pgCode` when available.
+
+`findUnique` / `findFirst` return `null` when no row is found — they do not throw a not-found error.
+
+## Schema: use accessors, not SQL names
+
+Foreign keys and `many()` targets refer to **schema accessors** (the keys in `defineSchema({ ... })`), not SQL table names.
+
+```ts
+// Wrong — "server_members" is the SQL table name
+userId: fk("server_members")
+
+// Right — "serverMembers" is the accessor
+userId: fk("serverMembers")
+```
+
+If you see `Foreign key references unknown table accessor "server_members"`, check the suggestions block for the correct camelCase accessor.
+
+## Queries: use TypeScript column names
+
+Filters, `select`, `omit`, `orderBy`, `groupBy`, and `create`/`update` `data` use **TypeScript property names** from your schema, not SQL `snake_case` names. Unknown keys fail at compile time (`unknown_column`).
+
+```ts
+// Wrong
+db.users.findMany({ where: { created_at: { gt: date } } });
+
+// Right
+db.users.findMany({ where: { createdAt: { gt: date } } });
+```
+
+## Schema drift
+
+Runtime errors like missing tables/columns often mean the database is behind your schema:
+
+1. Run `neoorm migrate dev` (or `neoorm migrate deploy` in production)
+2. Regenerate the client with `neoorm generate`
+
+`NeoOrmQueryError` may include a **Migration** line with pending migration info when schema drift is detected.
+
+## After changing the schema
+
+Always regenerate after editing `schema.ts`:
+
+```bash
+neoorm generate
+```
+
+If migrations are enabled, create and apply them:
+
+```bash
+neoorm migrate dev
+```
+
+## Migrations
+
+# Migrations
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `neoorm init` | Scaffold `neoorm.config.ts`, `schema.ts`, `.env.example` only (no codegen or migrations; run `neoorm migrate dev` after) |
+| `neoorm generate [--name <name>]` | Emit manifest, typed client, models, includes, and migrations (`--name` only when a migration is created) |
+| `neoorm migrate dev [--name <name>]` | Apply pending migrations (or record colliding CREATE TABLE files against the live schema), then generate a new one if `schema.ts` changed (`--name` only when a new migration is created) |
+| `neoorm migrate diff [--accept-data-loss] [--json]` | Preview the SQL a new migration would contain — no files written, no `--name` needed |
+| `neoorm migrate deploy` | Apply pending migrations (throws `migration_drift` if a pending `CREATE TABLE` targets a relation that already exists) |
+| `neoorm migrate status` | List applied vs pending migrations |
+| `neoorm migrate down [--steps N]` | Roll back the last N applied migrations (default 1) |
+| `neoorm migrate reset --force` | Drop the `public` schema (PostgreSQL) or all tables (SQLite / MySQL / MariaDB) and re-apply migrations (local dev) |
+| `neoorm db push` | Push the current `schema.ts` to the database (no migration file) |
+| `neoorm db pull` | Introspect the database into a schema file |
+
+## Generate outcomes
+
+`neoorm generate` always refreshes generated TypeScript files. It prints one of four outcomes:
+
+| Outcome | Meaning |
+|---------|---------|
+| Schema unchanged | Snapshot hash matches — no manifest or migration changes |
+| Client regenerated | Manifest changed but no database DDL needed |
+| Migration created | New `migrations/<timestamp>_<name>/migration.sql` written |
+| Migration blocked | Destructive or manual changes prevented writing SQL |
+
+Migration names are slugified (`Add Users` → `add_users`, capped at 50 chars) and prefixed with a timestamp so folders sort in apply order. `--name` is only needed when a migration is created: the CLI prompts on a TTY at that point (after pending migrations are applied in `dev`) and errors in non-interactive runs. Runs with no schema changes (client regeneration only) and pending-apply-only `dev` runs succeed without `--name` and never prompt. Older `*_migration` folders still apply in order.
+
+`migrate dev` holds its lock from before pending reconciliation through the optional name prompt, generation, and post-generation reconciliation/application.
+
+When migration is blocked, the CLI explains why. Re-run with `--accept-data-loss` to include destructive DDL such as table and column drops:
+
+```bash
+neoorm generate --name add_users --accept-data-loss
+```
+
+Appending a native enum value is ordinary DDL: `ALTER TYPE … ADD VALUE` on PostgreSQL, and `MODIFY … ENUM(...)` on MySQL and MariaDB. Removing or reordering values stays blocked after `--accept-data-loss`, and so do primary key changes (`primaryKey()` or a `.primary()` toggle), unsafe column type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL`. Generate writes no SQL for those and leaves `snapshot.json` unchanged. Dropping the last use of a PostgreSQL enum emits `DROP TYPE` after the column or table that used it is dropped. A default makes the new column safe on existing rows. `SET NOT NULL` needs a hand-written migration that updates existing nulls first. Renaming a table's SQL name while keeping its accessor emits `ALTER TABLE … RENAME TO` and keeps the rows. It is not a drop. Indexes keep their shape and are renamed with the table (`posts_title_idx` becomes `articles_title_idx`), so a later drop uses the name that exists in the database. SQLite has no `RENAME INDEX`, so that rename is a drop of the old name and a create of the new one. Changing `datasource.schema` moves the tables and existing enum types into the new schema instead of leaving them in `public`. Index and enum statements in a non-public schema are schema-qualified.
+
+To inspect the SQL before naming the migration, preview it first (read-only, needs no `--name`):
+
+```bash
+neoorm migrate diff
+neoorm migrate diff --json
+```
+
+## Existing tables vs pending CREATE TABLE
+
+`generate` diffs `snapshot.json`. If that file is missing, the first migration is a full `CREATE TABLE` script. `migrate deploy` will not run that SQL when those relations already exist (for example after `db push`). It throws `migration_drift` before any user statement.
+
+`neoorm migrate dev` detects the same collision, diffs the live database to `schema.ts`, applies that catch-up SQL (often none, sometimes `ALTER`), records the pending files in `_neoorm_migrations` using the on-disk checksums, and writes `snapshot.json`. Destructive catch-up still requires `--accept-data-loss`. Empty databases still run `CREATE TABLE` as before.
+
+## Deploy locking and checksums
+
+`neoorm migrate deploy` serializes concurrent runs and records a SHA-256 checksum of each applied `migration.sql`:
+
+| Dialect | Lock |
+|---------|------|
+| PostgreSQL | `pg_advisory_xact_lock` on the deploy transaction |
+| SQLite | `BEGIN IMMEDIATE` around the whole deploy (after `PRAGMA foreign_keys = OFF`) |
+| MySQL | `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection |
+| MariaDB | `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection |
+
+The ledger table `_neoorm_migrations` stores `name`, a SHA-256 `checksum` of `migration.sql`, and `down_checksum` for `down.sql`. Deploy refuses a missing `migration.sql`, a null checksum, or a checksum that does not match the file. It also refuses a pending migration that sorts before one already applied, so an earlier file cannot run after a later one. `migrate down` runs `down.sql` only when its checksum matches the value stored at apply time.
+
+PostgreSQL and SQLite apply pending files inside the deploy lock transaction: if a later statement fails, none of that run's new ledger rows remain. MySQL and MariaDB cannot roll back InnoDB DDL (`CREATE TABLE`, `ALTER`, `CREATE INDEX`) — each statement autocommits. After each committed statement, deploy records the count in `_neoorm_migration_progress`. The ledger row is inserted when the file finishes, and that progress row is removed. The next deploy skips the recorded statements and continues. A changed `migration.sql` is refused while progress for that file exists. `GET_LOCK` is session-scoped and still serializes concurrent deploys; migration SQL does not run under a savepoint. A `MODIFY` that clears a column default does not also emit `ALTER COLUMN … DROP DEFAULT`, because the `MODIFY` already restates the column without one.
+
+## Status
+
+```bash
+neoorm migrate status
+```
+
+Shows applied migrations (with timestamps), pending folders on disk, and warnings for drift (applied in DB but missing on disk).
+
+## Reset
+
+```bash
+neoorm migrate reset --force
+```
+
+Drops the `public` schema (PostgreSQL) or all tables (SQLite, MySQL, and MariaDB) and re-applies all migrations from disk. Requires `--force`. Use `--skip-apply` to only drop without re-applying.
+
+PostgreSQL reset recreates the schema owned by the connecting role. It does not `GRANT ALL ON SCHEMA … TO PUBLIC`.
+
+## Rollback
+
+`down.sql` and `snapshot.before.json` are written when `neoorm generate` or `neoorm migrate dev` creates a migration whose reverse diff is complete. The down SQL is the reverse schema diff (`next → prev`), with destructive changes accepted so rollbacks can drop columns or tables added in the forward migration. If that reverse needs a manual change — adding back a `NOT NULL` column with no default, setting `NOT NULL`, or another change `--accept-data-loss` does not emit — NeoORM writes neither file. `migrate down` then refuses the rollback and leaves `snapshot.json` unchanged.
+
+```bash
+neoorm migrate down
+neoorm migrate down --steps 2
+```
+
+Rolls back the most recently applied migration(s) by running each migration folder's `down.sql`, removing the ledger entry from `_neoorm_migrations`, and restoring `snapshot.json` from `snapshot.before.json`. A `down.sql` that omitted a manual change is refused before any SQL runs, and `snapshot.json` stays as it is.
+
+Legacy migrations without `down.sql` cannot be rolled back — re-generate the migration or add `down.sql` manually.
+
+Migration folders are not deleted on rollback (same as Prisma). Re-run `neoorm migrate deploy` to re-apply rolled-back migrations.
+
+After rollback, `schema.ts` may still describe a newer schema than the restored snapshot; `neoorm migrate dev` may generate a new forward migration. `db push` and `migrate down` are independent — push ignores the migration ledger. `db push` compiles `schema.ts` (not `snapshot.json`) and updates `snapshot.json` after a successful push so a later `generate` does not emit DDL already applied to the database.
+
+For a full wipe during local development, use `neoorm migrate reset --force` instead.
+
+## Seeding
+
+# Seeding
+
+`neoorm seed` runs a seed script against the database inside a single transaction. Any failure rolls the whole seed back, so failed runs are safe to retry.
+
+```
+neoorm seed [--env <name>] [--file <path>]
+```
+
+## Seed files
+
+By convention the seed lives next to the schema as `seed.ts` and exports a `seed(db)` function. `db` is a transaction-scoped client, so every write in the file is atomic:
+
+```ts
+// seed.ts
+import type { TransactionClient } from "neoorm";
+import { schema } from "./schema.js";
+
+export async function seed(db: TransactionClient<typeof schema._tables>) {
+	await db.users.upsert({
+		where: { email: "admin@example.com" },
+		create: { email: "admin@example.com", name: "Admin" },
+		update: {},
+	});
+	await db.tags.createMany({
+		data: [
+			{ slug: "news", name: "News" },
+			{ slug: "guides", name: "Guides" },
+		],
+		skipDuplicates: true,
+	});
+}
+```
+
+Annotating with `TransactionClient<typeof schema._tables>` gives fully typed repositories — the same types as the generated client. A default-exported function works too, and `SeedContext` from `neoorm` is available for manifest-agnostic helpers.
+
+## Environments
+
+`--env <name>` runs `seeds/<name>.ts` instead of `seed.ts`:
+
+```bash
+neoorm seed --env dev
+neoorm seed --file ./seeds/manual.ts
+```
+
+`--file` wins over `--env`, and both win over config (see below).
+
+## Idempotency
+
+Seeds are re-run by convention — there is no seed ledger. Write seeds so running them twice is safe: `upsert`, `findOrCreate`, and `createMany({ skipDuplicates: true })` are the building blocks. The transaction guarantees all-or-nothing per run, not across runs.
+
+## Configuration
+
+Pin defaults in `neoorm.config.ts` (CLI flags override them):
+
+```ts
+export default defineConfig({
+	// ...
+	seed: { env: "dev", file: "./seeds/base.ts" },
+});
+```
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `seed.file` | `string` | Default seed file, project-root relative |
+| `seed.env` | `string` | Default environment, runs `seeds/<env>.ts` next to the schema |
+
+See [Configuration](configuration.md) for the full config reference.
+
+## CLI reference
+
+# CLI reference
+
+Commands that read `neoorm.config.ts` load `.env` from the current working directory first. A different value already in the environment wins. `$NAME` and `${NAME}` in values are expanded, including when that variable is already set to the raw `.env` line.
+
+## `neoorm init`
+
+Scaffold a new NeoOrm project.
+
+```
+neoorm init [options]
+```
+
+Creates `neoorm.config.ts`, `schema.ts`, and `.env.example` only — no codegen or migrations. Run `neoorm migrate dev` afterwards to generate the client and first migration.
+
+On a TTY, `neoorm init` opens a Clack wizard (provider, database URL, schema path, output directory). If any scaffold files already exist, it asks before overwriting. Ctrl+C cancels. Flags skip the matching step. In CI / non-TTY, it uses defaults and fails if files already exist unless `--force` is passed.
+
+Options:
+- `--provider <provider>` — `postgresql` (default), `sqlite`, `mysql`, or `mariadb`. `postgres` and `pg` are aliases of `postgresql`. If omitted on a TTY, prompts to choose.
+- `--database-url <url>` — override database URL / file path (default: `postgresql://postgres:postgres@localhost:5432/myapp` for postgres, `./dev.db` for sqlite, `mysql://root@localhost:3306/myapp` for mysql, `mariadb://root@localhost:3306/myapp` for mariadb). Control characters are rejected. Quotes, whitespace, and backslashes are escaped in `neoorm.config.ts` and `.env.example`. When the provider is sqlite, a non-SQLite `scheme://` URL is rejected.
+- `--schema <path>` — schema file path (default: `./schema.ts`). Must end in `.ts`, `.mts`, or `.cts`, stay inside the project directory, and must not be `neoorm.config.ts`.
+- `--out <dir>` — generated output directory (default: `./neoorm`). Must stay inside the project directory, and cannot be the project directory, the schema file, or `neoorm.config.ts`.
+- `--force` — overwrite existing scaffold files without confirming
+
+## `neoorm generate`
+
+Generate manifest, typed client, models, includes, and migrations from your schema. With `generate.zod` in config, also writes `out/zod.ts` (install `zod` `^4`; generate warns if it is missing). With `generate.typebox`, also writes `out/typebox.ts` (install `typebox` `^1`; generate warns if it is missing). With `generate.elysia`, also writes `out/elysia.ts` (install `elysia` `>=1.2`; generate warns if it is missing).
+
+```
+neoorm generate [options]
+```
+
+Options:
+- `-n, --name <name>` — migration name (e.g. `--name add_users`). Only needed when a migration is created: prompts on a TTY at that point, errors in CI. Folders are `<timestamp>_<slug>` with the slug capped at 50 chars. No-change runs (client regeneration only) and pending-apply-only `dev` runs never prompt and succeed without `--name`.
+- `--accept-data-loss` — include destructive DDL such as column and table drops. Appending a native enum value is written without this flag. Removing or reordering enum values, primary key changes, unsafe type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL` stay blocked and need a default or a manual migration.
+
+## `neoorm migrate dev`
+
+Apply pending migrations, then generate a new migration if the schema changed. If a pending `CREATE TABLE` targets a relation that already exists, catch the live database up to `schema.ts` and record those files as applied instead of re-running the create.
+
+```
+neoorm migrate dev --name <name>
+```
+
+- `-n, --name <name>` — same as `generate`: only needed when `dev` creates a migration, prompts on a TTY at that point, errors in CI. Applying pending migrations never requires `--name`. Not used by `deploy`, `status`, `reset`, or `down`.
+
+## `neoorm migrate diff`
+
+Preview the migration SQL `generate` / `migrate dev` would write, without writing anything.
+
+```
+neoorm migrate diff [--accept-data-loss] [--json]
+```
+
+Read-only: diffs `schema.ts` against `snapshot.json` only. No database connection, no files written, and `--name` is never needed (ignored if passed). Shows the exact statements that would go into `migration.sql`, so you can inspect a change before naming it.
+
+- `--accept-data-loss` — include destructive DDL in the preview (by default destructive changes are reported as blocked, same as `generate`)
+- `--json` — print `{ schemaChanged, sql, blocked, destructiveBlocked, warnings }` instead of human-readable text
+
+Exit code is `1` when destructive changes would block the migration (mirrors `generate`), `0` otherwise. For already-written but unapplied migrations, use `migrate status`.
+
+## `neoorm migrate deploy`
+
+Apply all pending migrations. Throws `migration_drift` if a pending `CREATE TABLE` would hit an existing relation.
+
+```
+neoorm migrate deploy
+```
+
+## `neoorm migrate status`
+
+List applied vs pending migrations.
+
+```
+neoorm migrate status
+```
+
+Shows timestamps, pending folders on disk, and warnings for applied migrations missing on disk.
+
+## `neoorm migrate down`
+
+Roll back the most recently applied migration(s).
+
+```
+neoorm migrate down [--steps N]
+```
+
+- `--steps` — number of migrations to roll back (default: 1)
+
+Requires `down.sql` and `snapshot.before.json` in each migration folder (written automatically by `neoorm generate` and `neoorm migrate dev`).
+
+## `neoorm migrate reset`
+
+Drop the `public` schema (PostgreSQL) or all tables (SQLite, MySQL, and MariaDB) and re-apply all migrations.
+
+```
+neoorm migrate reset --force [--skip-apply]
+```
+
+- `--force` — required (safety guard)
+- `--skip-apply` — only drop, don't re-apply
+
+PostgreSQL: the connecting role owns the recreated schema. `PUBLIC` is not granted.
+
+## `neoorm seed`
+
+Run a seed script against the database inside a single transaction. Any failure rolls the whole seed back.
+
+```
+neoorm seed [--env <name>] [--file <path>]
+```
+
+- `--env <name>` — run `seeds/<name>.ts` (next to `schema.ts`) instead of `seed.ts`
+- `--file <path>` — run a specific seed file (wins over `--env` and config)
+
+Resolution order: `--file` → config `seed.file` → `seeds/<env>.ts` → `seed.ts`. The client is compiled from `schema.ts`, so seeding works on a fresh checkout with no codegen. Write idempotent seeds (`upsert`, `findOrCreate`, `createMany` with `skipDuplicates`) — re-runs are by convention, there is no seed ledger. See [Seeding](seeding.md).
+
+## `neoorm docs`
+
+Serve the NeoOrm documentation that ships with this package. A project's own `docs/` directory is not used. Raw HTML in the markdown is escaped.
+
+```
+neoorm docs [options]
+```
+
+Options:
+- `-p, --port <port>` — port to listen on (default: `7583`)
+- `-H, --host <host>` — host to bind (default: `127.0.0.1`)
+- `--open` — open the docs site in your default browser
+
+The sidebar includes a search box with live results across all documentation pages.
+
+## `neoorm studio`
+
+Browse and edit data in a local Studio UI (spreadsheet grid, SQL console, query playground, schema explorer, ER graph, migrate status).
+
+```
+neoorm studio [options]
+```
+
+Options:
+- `-p, --port <port>` — port to listen on (default: `7584`)
+- `-H, --host <host>` — host to bind (default: `127.0.0.1`)
+- `--open` — open Studio in your default browser
+- `--read-only` — block row mutations and SQL that writes, including `EXPLAIN` of a write and data-modifying CTEs
+- `--verbose` — log SQL statements executed by Studio
+- `--token <token>` — require this token for API access (generated automatically when binding a non-loopback host). The opened browser URL does not include it. Loopback still checks `Host` / `Origin` / `Content-Type` so other websites cannot call the API.
+- `--er-layout <path>` — enable team-shared ER layout stored at `<path>` (e.g. `./neoorm.er-layout.json`); `PUT` is blocked under `--read-only`
+
+See [Studio](studio.md) for features, keyboard shortcuts, and security notes.
+
+## `neoorm db push`
+
+Push the current `schema.ts` to the database without going through the migration ledger. You do not need to run `generate` first — push compiles the schema file you just saved. After a successful push, `snapshot.json` is updated so later `generate` does not emit the same DDL again.
+
+```
+neoorm db push
+```
+
+## `neoorm db pull`
+
+Introspect the database and write a schema file.
+
+```
+neoorm db pull
+```
+
+## Validation
+
+# Validation
+
+`neoorm generate` can emit runtime validation schemas alongside your typed client from a single validator-neutral IR. Each table gets **Select**, **Create**, and **Update** scalar schemas that stay in sync with your database columns and constraints.
+
+## Supported printers
+
+| Printer | Config flag | Output file | Peer dependency | Guide |
+|---------|-------------|-------------|-----------------|-------|
+| **Zod 4** | `generate.zod: true` | `out/zod.ts` | `zod@^4` | [Zod schemas](zod.md) |
+| **TypeBox 1.x** | `generate.typebox: true` | `out/typebox.ts` | `typebox@^1` | [TypeBox schemas](typebox.md) |
+| **Elysia `t`** | `generate.elysia: true` | `out/elysia.ts` | `elysia>=1.2` | [Elysia schemas](elysia.md) |
+
+> [!TIP]
+> Building an Elysia 1.x server? Use `generate.elysia` rather than `generate.typebox` — Elysia bundles its own `t` schema types, so standalone TypeBox 1.x objects will not type-check as route `body:`.
+
+## Enabling codegen
+
+```ts
+// neoorm.config.ts
+import { defineConfig } from "neoorm";
+
+export default defineConfig({
+  schema: "./schema.ts",
+  out: "./neoorm",
+  datasource: { provider: "postgresql", url: process.env.DATABASE_URL! },
+  generate: {
+    zod: true,
+    // typebox: true,
+    // elysia: true,
+  },
+});
+```
+
+## Shared constraints from `schema.ts`
+
+Column helpers in [Schema DSL](schema.md#typed-constraint-helpers) flow directly into all three printers:
+
+- `.maxLength(n)`, `.minLength(n)`, `.notEmpty()` → string length rules
+- `.min(n)`, `.max(n)`, `.positive()` → numeric bounds
+- `.email()` / `.url()` (and columns named `email`, `*Email`, `url`, `*Url`) → email / URL string formats
+- `.notNull()`, `.default(...)`, `id()`, `serial()`, `timestamps()` → required vs optional fields on Create and Update schemas
+- `enumType([...])` → literal union / enum validators
+
+## Combining multiple printers
+
+You can enable more than one printer at the same time. When Zod is enabled, `out/client.ts` re-exports Zod schemas flat (`export *`) and namespaces TypeBox and Elysia (`export * as typebox`, `export * as elysia`) to avoid symbol collisions. When TypeBox and Elysia are enabled without Zod, TypeBox is flat and Elysia is namespaced.
 
 ## Zod schemas
+
+# Zod schemas
 
 `neoorm generate` can print Select, Create, and Update **scalar** Zod schemas next to the typed client. Codegen maps your schema to a validator-neutral IR first; Zod, [TypeBox](typebox.md), and [Elysia `t`](elysia.md) are the printers shipped today.
 
@@ -1279,6 +2285,8 @@ metadata: jsonb().schema({
 ```
 
 ## TypeBox schemas
+
+# TypeBox schemas
 
 `neoorm generate` can print Select, Create, and Update **scalar** TypeBox schemas next to the typed client. Codegen maps your schema to a validator-neutral IR first; TypeBox 1.x is one printer (alongside [Zod](zod.md) and [Elysia `t`](elysia.md)).
 
@@ -1420,6 +2428,8 @@ metadata: jsonb().schema({
 
 ## Elysia schemas
 
+# Elysia schemas
+
 `neoorm generate` can print Select, Create, and Update **scalar** Elysia `t` schemas next to the typed client. Codegen maps your schema to a validator-neutral IR first; this printer emits `import { t } from "elysia"` so the objects drop into route `body:` / `query:` the same way as hand-written `t.Object({ title: t.String() })`.
 
 Generated schemas match the TypeScript shapes of row / insert / update scalars — not nested relation writes (`connect`, `create`, `set`). Those stay TypeScript-only.
@@ -1550,1261 +2560,18 @@ metadata: jsonb<{ featured: boolean; category?: string }>(),
 // → metadata: t.Nullable(t.Object({ featured: t.Boolean(), category: t.Optional(t.String()) }))
 ```
 
-## Queries
+## PostgreSQL
 
-## Find
+# PostgreSQL
 
-```ts
-// By ID (scalar primary key — pass a string)
-const user = await db.users.findById(id);
+PostgreSQL is NeoORM's default dialect. It uses the `pg` driver, `$1, $2` positional parameters, `RETURNING` on all writes, and native support for JSONB, arrays, enums, ranges, full-text search, and extensions.
 
-// By composite primary key — pass an object with all PK columns
-const item = await db.items.findById({ tenantId: "t1", itemCode: "c1" });
-
-// First match (null if not found)
-const user = await db.users.findFirst({ where: { email: "a@b.com" } });
-
-// All matching
-const users = await db.users.findMany({
-  where: { published: true },
-  take: 20,
-  skip: 40,
-});
-
-// First match after skip, or with DISTINCT ON (null if not found)
-await db.users.findFirst({ orderBy: { email: "asc" }, skip: 1 });
-await db.users.findFirst({
-  distinct: ["email"],
-  orderBy: { email: "asc" },
-});
-
-// Unique constraint lookup
-const user = await db.users.findUnique({ where: { slug: "hello" } });
-```
-
-Unique `where` (`findUnique`, `upsert`, `findOrCreate`) is scalar equality per unique field — `{ email: "a@b.com" }`, not a filter. `{ equals: value }` is accepted and unwrapped to the scalar. Other operators (`contains`, `in`, `mode: "insensitive"`) throw `unique_where_invalid`. Partial unique indexes are valid targets: pass the indexed columns; the index `WHERE` is applied automatically so the lookup stays unique. Singular `update`/`delete` start from the same unique identification but additionally accept extra filter fields, which are `AND`'d onto the statement (see below).
-
-## Create
-
-```ts
-const created = await db.users.create({ data: { email: "a@b.com" } });
-created.id; // primary key is always returned
-
-// Pass returnCreated: true to get the full row (defaults, timestamps, …)
-const user = await db.users.create({
-  data: { email: "a@b.com" },
-  returnCreated: true,
-});
-
-// `with` also returns the full row (plus relations)
-const post = await db.posts.create({
-  data: { title: "Hello", body: "…", authorId: user.id },
-  with: { author: true },
-});
-
-// Bulk insert (returns count)
-const count = await db.users.createMany({
-  data: [{ email: "a@b.com" }, { email: "b@b.com" }],
-});
-
-// Skip unique / primary-key conflicts (`ON CONFLICT DO NOTHING`).
-// Does not ignore CHECK or foreign-key violations.
-const skipped = await db.users.createMany({
-  data: [{ email: "a@b.com" }, { email: "a@b.com" }],
-  skipDuplicates: true,
-});
-
-// Bulk insert with returned rows (serial IDs, UUIDs, defaults materialized)
-const users = await db.users.createManyAndReturn({
-  data: [{ email: "a@b.com" }, { email: "b@b.com" }],
-  skipDuplicates: true,
-});
-```
-
-On MySQL (no `RETURNING`), serial-PK batches are hydrated with a follow-up re-select so DB-side defaults come back too; MariaDB uses `RETURNING` directly.
-
-Unknown keys in `data` fail at compile time (`unknown_column`), same as `where`.
-
-## Update
-
-Singular `update` requires a unique `where` (primary key, `@unique` column, composite unique index, or partial unique index). Extra filter fields are allowed and compiled as additional `AND` predicates, so conditional single-row writes stay atomic — if the extras do not match, the update touches 0 rows and returns `null`. Use `updateMany` when there is no unique identifier.
-
-```ts
-// Revoke a session only if it is still unrevoked (one statement)
-await db.sessions.update({
-  where: { token, revokedAt: { isNull: true } },
-  data: { revokedAt: new Date() },
-});
-```
-
-```ts
-// Returns {} on success, null if no row matched
-const updated = await db.users.update({
-  where: { id: userId },
-  data: { email: "new@b.com" },
-});
-
-// Pass returnUpdated: true to get the updated row back
-const user = await db.users.update({
-  where: { id: userId },
-  data: { email: "new@b.com" },
-  returnUpdated: true,
-});
-
-// By ID (scalar PK — string; composite PK — object)
-const user = await db.users.updateById(id, { data: { name: "New" } });
-const item = await db.items.updateById(
-  { tenantId: "t1", itemCode: "c1" },
-  { data: { name: "Updated" } },
-);
-
-// Multiple records
-const count = await db.users.updateMany({
-  where: { email: { contains: "@old" } },
-  data: { status: "archived" },
-});
-
-const updated = await db.users.updateManyAndReturn({
-  where: { email: { contains: "@old" } },
-  data: { status: "archived" },
-});
-
-const post = await db.posts.update({
-  where: { id: postId },
-  data: { title: "New" },
-  with: { author: true }, // full row plus relations; no returnUpdated needed
-});
-```
-
-Numeric columns (`int`, `serial`, `decimal`, `bigint`) also accept `{ increment }`, `{ decrement }`, `{ multiply }`, and `{ set }`. These compile to `col = col ±/* $n` so concurrent updates do not clobber each other. `{ set: value }` is the same assignment as a plain value. `NULL + 1` stays SQL NULL.
-
-```ts
-await db.posts.update({
-  where: { id: postId },
-  data: { views: { increment: 1 } },
-});
-
-await db.posts.updateMany({
-  where: { published: true },
-  data: { views: { multiply: 2 } },
-});
-```
-
-On dialects without `RETURNING` (MySQL; MariaDB for updates), `returnUpdated` / `updateManyAndReturn` re-select the rows after writing: by primary key when the table has one (composite keys included), otherwise by the original predicate. PK-less re-selects return currently-matching rows, so if `data` changed a filtered column the result may differ from the pre-update set.
-
-Top-level to-one relation filters in `updateMany` compile to `UPDATE..JOIN` on MySQL/MariaDB (automatic) instead of `EXISTS` subqueries; pass `useJoin: true` for the `UPDATE..FROM` form on PostgreSQL (`useJoin: false` forces `EXISTS`). To-many (`some`/`every`/`none`), M2M, and nested filters always use `EXISTS`. SQLite has no join form — `useJoin: true` fails there.
-```
-
-## Delete
-
-Singular `delete` requires a unique `where`. Like `update`, it accepts extra filter fields that are `AND`'d onto the statement — a miss deletes 0 rows and returns `null`. Use `deleteMany` for bulk deletes.
-
-```ts
-// Returns {} on success, null if no row matched
-await db.users.delete({ where: { id: userId } });
-
-// Pass returnDeleted: true to get the deleted row back
-const deleted = await db.users.delete({
-  where: { id: userId },
-  returnDeleted: true,
-});
-
-// `with` also returns the full row (plus relations), even without returnDeleted
-const post = await db.posts.delete({
-  where: { id: postId },
-  with: { author: true },
-});
-
-// Scalar PK — pass a string
-await db.users.deleteById(userId);
-
-// Composite PK — pass an object
-await db.items.deleteById({ tenantId: "t1", itemCode: "c1" });
-
-const count = await db.users.deleteMany({
-  where: { email: { contains: "@spam" } },
-});
-
-const deletedRows = await db.users.deleteManyAndReturn({
-  where: { email: { contains: "@spam" } },
-});
-```
-
-## Upsert
-
-```ts
-await db.users.upsert({
-  where: { email: "a@b.com" },
-  create: { email: "a@b.com", name: "A" },
-  update: { name: "A" },
-});
-```
-
-## Find or create
-
-Atomically insert a row or return an existing one when a unique constraint matches. Unlike `upsert`, existing rows are never updated.
-
-`where` must identify a unique constraint (same rules as `findUnique` and `upsert`).
-
-Postgres issues `INSERT … ON CONFLICT DO UPDATE` with a no-op assignment so `RETURNING` always includes the row — including when a concurrent session already inserted it. `created` is `(xmax = 0)` (inserted vs existing). A no-op update can fire `UPDATE` triggers; column values are not changed.
-
-Under `SERIALIZABLE` (and sometimes `REPEATABLE READ`), a concurrent insert can still abort the transaction with a serialization failure. Retry the whole `$transaction`. SQLite, MySQL, and MariaDB use find-then-insert and retry the find after a unique violation.
-
-```ts
-const { record, created } = await db.tags.findOrCreate({
-  where: { slug: "orm" },
-  create: { slug: "orm", name: "ORM" },
-});
-// created: true if a new row was inserted, false if an existing row was returned
-```
-
-## Where clauses
-
-### Column filters
-
-Equality shorthand and explicit operators:
-
-```ts
-await db.posts.findMany({ where: { published: true } });
-
-await db.posts.findFirst({
-  where: {
-    title: { contains: "ORM" },
-    views: { gte: 100 },
-    id: { in: ["post_1", "post_2"] },
-  },
-});
-```
-
-Unknown column names and operators fail at compile time (`unknown_column`, with “did you mean” hints). JSON columns may still use a plain object as equality (`{ metadata: { featured: true } }`).
-
-Operator bags are named filter interfaces (`StringFilter`, `ComparableFilter`, `JsonFilter` — also exported from `neoorm/schema`), so a wrong operator points at the filter instead of dumping the whole input type:
-
-```ts
-// error TS2353: 'contains' does not exist in type 'ComparableFilter<string>'.
-await db.posts.findMany({ where: { price: { contains: "9" } } });
-```
-
-| Type | Operators |
-|------|-----------|
-| String | `equals`, `contains`, `startsWith`, `endsWith`, `search`, `searchTs`, `in`, `notIn`, `mode` |
-| Numeric / Date | `equals`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn` |
-| JSON | `jsonContains`, `hasKey`, `hasAnyKeys`, `hasAllKeys`, `path` |
-| PostGIS (`geometry`, `geography`, `point`) | `intersects`, `within`, `dWithin` |
-| All nullable | `isNull`, `isNotNull` |
-
-`contains`, `startsWith`, `endsWith`, and `equals` compile to `LIKE` / `=`. Pass sibling `mode: "insensitive"` for case-folding (`ILIKE` on Postgres, `LOWER(col) LIKE LOWER($n)` on SQLite/MySQL/MariaDB). SQLite `LIKE` is ASCII case-insensitive even in default mode. `%` and `_` in the search string are matched literally (`ESCAPE '\'` on Postgres/SQLite, `ESCAPE '\\'` on MySQL/MariaDB).
-
-`search` is POSIX regex on PostgreSQL (`~`, or `~*` with `mode: "insensitive"`), `REGEXP_LIKE` on MySQL 8, `REGEXP` on MariaDB, and JavaScript `RegExp` (`REGEXP` / `regexp_i`) on SQLite.
-
-`searchTs` is full-text search: `to_tsvector(...) @@ plainto_tsquery(...)` on PostgreSQL, `MATCH ... AGAINST (... IN NATURAL LANGUAGE MODE)` on MySQL/MariaDB, and unsupported on SQLite (it fails at query-build time — SQLite FTS5 needs virtual tables). It works on `text` / `citext` columns and directly on `tsvector()` columns (no `to_tsvector` wrapper):
-
-```ts
-await db.posts.findMany({
-  where: { title: { searchTs: "orm tutorial" } },
-});
-
-await db.posts.findMany({
-  where: {
-    title: {
-      searchTs: { query: "orm tutorial", language: "german", parser: "phrase" },
-    },
-  },
-});
-```
-
-`parser` is `plain` (`plainto_tsquery`, the default), `phrase` (`phraseto_tsquery`), or `websearch` (`websearch_to_tsquery`). `language` defaults to `english` and must match `/^[a-z_]+$/` since it is interpolated as the `regconfig`. On MySQL/MariaDB the `language` and `parser` options are accepted but ignored.
-
-JSON operators on PostgreSQL use `@>`, `?`, and `#>` / `#>>`. On SQLite they compile to `json_patch` (object containment), `json_each` (key existence), and `json_extract` (path). On MySQL and MariaDB they compile to `JSON_CONTAINS`, `JSON_CONTAINS_PATH`, and `JSON_EXTRACT`.
-
-```ts
-await db.posts.findMany({
-  where: { title: { contains: "orm", mode: "insensitive" } },
-});
-
-await db.users.findMany({
-  where: { email: { equals: "Ada@Example.com", mode: "insensitive" } },
-});
-
-await db.posts.findMany({
-  where: { title: { search: "^Neo", mode: "insensitive" } },
-});
-```
-
-### Logical combinators
-
-```ts
-await db.users.findMany({
-  where: {
-    OR: [
-      { email: { contains: "@example.com" } },
-      { email: { contains: "@test.com" } },
-    ],
-    NOT: { name: { isNull: true } },
-    createdAt: { gte: new Date("2025-01-01") },
-  },
-});
-```
-
-Empty `OR: []` matches no rows. Empty `AND: []` matches every row. Empty `in: []` is false; `{ OR: [{ id: { in: [] } }, { name: "Ada" }] }` still matches the other branch.
-
-### Relation filters
-
-```ts
-// users who have at least one published post
-await db.users.findMany({
-  where: { posts: { some: { published: true } } },
-});
-
-// posts whose author has a verified email
-await db.posts.findMany({
-  where: { author: { email: { contains: "@" } } },
-});
-
-// posts tagged "orm" (many-to-many via junction table)
-await db.posts.findMany({
-  where: { tags: { some: { slug: "orm" } } },
-});
-```
-
-| Pattern | Use for |
-|---------|---------|
-| `authorId: "user_1"` | Filter by FK column value |
-| `author: { email: "a@b.c" }` | Filter by related record (to-one) |
-| `posts: { some: { ... } }` | At least one related record matches (to-many) |
-| `posts: { every: { ... } }` | All related records match (to-many). Compiled as `NOT EXISTS` of related rows that fail the nested filter. |
-| `posts: { none: { ... } }` | No related records match (to-many) |
-
-Relation filters compile to SQL `EXISTS` subqueries, so they work with `findMany`, `count`, `updateMany`, and `deleteMany` without duplicate rows.
-
-### JSON and decimal filters
-
-```ts
-// jsonb — partial / subset match (`@>` on PostgreSQL, `json_patch` on SQLite)
-await db.posts.findMany({
-  where: { metadata: { jsonContains: { featured: true } } },
-});
-
-// jsonb — key existence and path filters
-await db.posts.findMany({
-  where: {
-    metadata: {
-      hasKey: "featured",
-      hasAnyKeys: ["category", "tags"],
-      path: { segments: ["category"], equals: "engineering" },
-    },
-  },
-});
-
-// decimal — compare as strings
-await db.posts.findMany({
-  where: { price: { gte: "9.99", lte: "49.99" } },
-});
-```
-
-### `distinct`
-
-PostgreSQL `DISTINCT ON` — `orderBy` must lead with the same columns (key order is the ORDER BY prefix):
-
-```ts
-await db.users.findMany({
-  distinct: ["email"],
-  orderBy: { email: "asc" },
-});
-```
-
-Not supported on MySQL or MariaDB (`DISTINCT ON` is PostgreSQL-only; SQLite emulates it with `ROW_NUMBER()`). Use `groupBy({ by: [...] })` or a raw `db.sql` query instead.
-
-## Eager loading with `with`
-
-Relations are eagerly loaded in `findMany`, `findFirst`, and `findById` via the `with` option.
-
-### Strategy
-
-NeoORM uses a relation-loading planner that picks the fewest round-trips per `with` tree:
-
-- **LEFT JOIN** — to-one relations where the parent table owns the foreign key are resolved in the main query. No additional round-trips.
-- **JOIN + `json_agg`** — a single inverse has-many include may use one collection `LEFT JOIN` with `GROUP BY`. A second collection is a correlated subquery so sizes N and M do not become N×M rows.
-- **Correlated `json_agg` subquery** — inverse has-many relations (and simple linear nested chains) are embedded in the main `SELECT` as correlated subqueries. Multiple top-level relations can be inlined in the same query alongside JOINs.
-- **Inline `COUNT` subquery** — simple `_count` on has-many relations is embedded in the main `SELECT`. At most one `_count` collection uses a `LEFT JOIN`; additional counts are correlated `COUNT(*)` subqueries.
-- **Batch query** — many-to-many, nested `with` on to-one, sibling-heavy trees, and other complex shapes fall back to batched `WHERE IN (...)` queries (one per relation level). Sibling batch queries at the same level run in parallel. Nested `take`/`skip` on those batches apply **per parent** (window ranking), not to the whole `IN` list.
-
-Typical query counts:
-
-- `with: { author: true }` → **1** query (JOIN)
-- `with: { posts: true }` → **1** query (`json_agg` subquery)
-- `with: { author: true, comments: true }` → **1** query (JOIN + `json_agg`)
-- `with: { posts: { with: { comments: { with: { author: true } } } } }` on a linear chain → **1** query (nested `json_agg`)
-- M2M or sibling nested relations → **1 + batch levels** (parallel per level)
-
-```ts
-// Single query — author via LEFT JOIN
-const posts = await db.posts.findMany({ with: { author: true } });
-
-// Last 5 published comments per post
-const posts = await db.posts.findMany({
-  with: {
-    comments: {
-      where: { published: true },
-      orderBy: { createdAt: "desc" },
-      take: 5,
-    },
-  },
-});
-
-// Single query — author via JOIN, comments via correlated json_agg
-const posts = await db.posts.findMany({
-  with: { author: true, comments: { with: { author: true } } },
-});
-```
-
-To-one includes with `where` load as a batch query: the relation is the matching row, or `null`.
-
-### Selective return types
-
-Root `select` and `omit` project the parent row. Relation shapes still come from `with` (including nested `select`). `select` and `omit` cannot be used together.
-
-```ts
-const users = await db.users.findMany({
-  select: { id: true, email: true },
-  with: { posts: { select: { title: true } } },
-});
-// { id, email, posts: Array<{ title }> }
-
-const publicUsers = await db.users.findMany({
-  omit: { createdAt: true, updatedAt: true },
-});
-```
-
-Nested relation `select` also narrows the TypeScript return type:
-
-```ts
-const users = await db.users.findMany({
-  with: { posts: { select: { title: true } } },
-});
-// users[0].posts[0].title is string; .body is excluded from the type
-```
-
-### Sensitive columns (`.hidden()`) and API responses (`strip`)
-
-Mark sensitive columns in the schema with `.hidden()`:
-
-```ts
-password: text().notNull().hidden(),
-```
-
-By default, queries **omit** hidden columns from the result (root table and nested `with` includes). Pass `includeHidden: true` when the app needs them (for example password verification on login):
-
-```ts
-const user = await db.users.findFirst({
-  where: { email: input.email },
-  includeHidden: true,
-});
-```
-
-Nested includes follow the same rule:
-
-```ts
-const posts = await db.posts.findMany({
-  with: { author: true }, // author.password omitted
-});
-
-const posts = await db.posts.findMany({
-  with: { author: { includeHidden: true } },
-});
-```
-
-You can still use `select` to fetch a subset that includes hidden columns. Use query `omit` to skip non-hidden columns you do not want fetched. Use `.strip()` when you fetched sensitive fields internally but want a safe object for the response:
-
-```ts
-const user = await db.users.findById(id, { includeHidden: true });
-if (!user) return null;
-return user.strip(); // plain object without password
-
-return user.strip({ refreshToken: true }); // hidden + extra column keys
-```
-
-`.strip()` is attached when the table has `.hidden()` columns (and on nested `with` rows that do). It is non-enumerable, recurses into nested relations, and returns a plain object (no `.strip` method) suitable for JSON responses.
-
-## Offset pagination
-
-Page numbers, admin tables, and **Paginated Read** benchmarks should use `findMany({ take, skip, orderBy })`. That path is `LIMIT`/`OFFSET` on the same cached SELECT as find-all (no extra row, no cursor encoding).
-
-```ts
-const page = await db.posts.findMany({
-  orderBy: { id: "asc" },
-  take: 20,
-  skip: 40,
-});
-```
-
-Do not use `paginate` for that comparison: `paginate` is keyset pagination (`take + 1`, cursors, `hasMore`).
-
-## Cursor pagination
-
-For feeds, infinite scroll, and large tables, use `paginate` instead of `take`/`skip`. It uses **keyset pagination** on your `orderBy` columns plus the table primary key as a stable tiebreaker.
-
-```ts
-let cursor: { createdAt: Date; id: string } | null = null;
-
-for (;;) {
-  const page = await db.posts.paginate({
-    where: { published: true },
-    orderBy: { createdAt: "desc" },
-    take: 20,
-    ...(cursor ? { after: cursor } : {}),
-    with: { author: true },
-  });
-
-  for (const post of page.items) { /* render */ }
-
-  if (!page.hasMore) break;
-  cursor = page.nextCursor;
-}
-```
-
-- `orderBy` is required; scalar `id` is appended automatically when omitted.
-- `select`, `omit`, and `includeHidden` work like `findMany`. Cursor fields used by `orderBy` stay in the SQL (and in `nextCursor` / `prevCursor`) even when omitted from `items`.
-- `take` is the page size; `hasMore` / `hasPrevious` use a `take + 1` probe in the query direction. A `before` page also probes once forward so `hasMore` is not assumed true. After an `after` page, `hasPrevious` is true because `after` was passed.
-- `after` is a typed cursor (`nextCursor` from the previous page). `before` walks the other way (`prevCursor`).
-- `after` and `before` can be combined as exclusive window bounds; pass both on every windowed call.
-- For HTTP APIs, encode cursors with `encodeCursor` / `decodeCursor` from `neoorm`.
-- On feed tables, add a composite index on the sort columns.
-
-Walk backward (e.g. “load newer” on a descending feed):
-
-```ts
-const newer = await db.posts.paginate({
-  where: { published: true },
-  orderBy: { createdAt: "desc" },
-  take: 20,
-  before: page.prevCursor,
-});
-```
-
-## Aggregates
-
-### Relation counts in `with`
-
-```ts
-const users = await db.users.findMany({
-  with: {
-    _count: { posts: true },
-    profile: true,
-  },
-});
-// users[0]._count.posts === number
-```
-
-Optional per-relation filter: `_count: { posts: { where: { published: true } } }`.
-
-### Table-level `aggregate()`
-
-```ts
-const stats = await db.posts.aggregate({
-  where: { published: true },
-  _count: { _all: true, authorId: true },
-  _avg: { views: true },
-});
-// { _count: { _all: number, authorId: number }, _avg: { views: number | null } }
-```
-
-`_count: true` is still `COUNT(*)` and returns `_count: number`. A field map uses `COUNT(col)` (nulls are skipped) — not `DISTINCT`.
-
-Single-table grouped stats use `groupBy()`. Cross-table dashboards still use `db.sql` (same compiler as `neoorm/sql`) or `sqlBuilder` composed into `db.sql`.
-
-### `groupBy()`
-
-```ts
-const byAuthor = await db.posts.groupBy({
-  by: ["authorId"],
-  where: { published: true },
-  _count: { _all: true, authorId: true },
-  _avg: { views: true },
-  having: { _count: { _all: { gte: 5 }, authorId: { gt: 0 } } },
-  orderBy: { _count: { _all: "desc" } },
-  take: 10,
-});
-// { authorId: string, _count: { _all: number, authorId: number }, _avg: { views: number | null } }[]
-```
-
-Star `_count: true` still works with `having: { _count: { gte: 5 } }` and `orderBy: { _count: "desc" }`.
-
-`where` filters rows before grouping. `having` filters groups (aggregates only). `by` alone lists distinct groups — useful when you need grouped aggregates rather than `findMany({ distinct })`.
-
-## Count
-
-```ts
-const total = await db.users.count({ where: { active: true } });
-const uniqueEmails = await db.users.count({ distinct: "email" });
-const fieldCounts = await db.users.count({
-  select: { _all: true, email: true },
-});
-// { _all: number, email: number }
-
-const taken = await db.users.exists({ where: { email: "a@b.com" } });
-```
-
-`count()` returns a number unless `select` is set. `distinct` is `COUNT(DISTINCT col)` on one column and cannot be combined with `select`. Field `select` / `_count` maps are non-null `COUNT(col)`, not distinct.
-
-`exists()` runs `SELECT 1 … LIMIT 1` and returns a boolean. Use `count()` when you need the actual number of matches.
-
-## Raw SQL
-
-`db.sql` and `import { sql } from "neoorm/sql"` share one compiler. Interpolate values, `sqlId("table")`, nested `sql\`...\`` fragments, or `sqlBuilder.compile()`. `sqlBuilder` covers select/join/where/group/order/limit with bound params; use `db.sql` for HAVING and other raw tails.
-
-```ts
-import { sql, sqlBuilder, sqlId } from "neoorm/sql";
-
-const ident = sqlId("users");
-const filter = sql`email = ${"a@b.com"}`;
-const rows = await db.sql`SELECT * FROM ${ident} WHERE ${filter}`;
-
-const grouped = sqlBuilder
-  .selectFrom("users")
-  .select(["id", "email"])
-  .where("email", "=", "a@b.com")
-  .orWhere(sql`role = ${"admin"}`)
-  .groupBy("id", "email")
-  .limit(10)
-  .compile();
-await db.sql`${grouped} HAVING count(*) > ${0}`;
-```
-
-`db.execute({ text, params })` runs already-compiled SQL. With PostgreSQL tenant `schema`, `db.sql` / `db.execute` qualify unqualified manifest table names (same as `db.sqlId("users")`). Already-qualified `schema.table` identifiers are unchanged.
-
-## Logging SQL
-
-Pass `beforeQuery` / `afterQuery` when creating the client. They run for repository methods and `db.sql` / `db.execute`, including queries inside `$transaction`. BEGIN/COMMIT/SAVEPOINT are not included.
-
-```ts
-const db = createNeoOrmClient(manifest, {
-  afterQuery: ({ sql, params, durationMs, error }) => {
-    if (error || durationMs > 100) {
-      console.warn({ sql, params, durationMs, error });
-    }
-  },
-});
-```
-
-## Relation writes
-
-`create` and `update` accept nested relation writes alongside scalar fields. Relation-only updates are supported (no scalar `SET` required). Nested to-one `create` on `update` (and `create`) runs in the same transaction as the parent row so a failed parent write does not leave an orphan.
-
-## Supported operations
-
-| Relation kind | Operations |
-|---------------|------------|
-| **To-one** (outgoing FK) | `connect`, `connectOrCreate`, `create`, `disconnect` (nullable FK only) |
-| **One-to-many** (inverse) | `create`, `connect`, `disconnect`, `set`, `delete` |
-| **Many-to-many** | `connect`, `connectOrCreate`, `disconnect`, `set`, `delete` |
-
-`connect`, `set`, `disconnect`, and `delete` identify related rows by the **target table's primary key**: `{ id: ... }` or `{ userId: ... }` for a scalar PK, or an object with **every** PK column for a composite key. A single-column `fk()` still stores one referenced value; a composite `foreignKey()` extra assigns **each** local column from the matching target field (never a concatenated PK string).
-
-A relation field must be a **pure write bag**: every key is one of those operations. Mixing a write op with extra fields (`{ create: { name: "A" }, foo: 1 }`), passing a scalar, or passing `{}` throws `invalid_nested_write` — the parent row is not written. To-one `connectOrCreate` cannot be mixed with `connect` or `create`.
-
-## Examples
-
-### To-one on update
-
-```ts
-await db.posts.update({
-  where: { id: postId },
-  data: {
-    author: { connect: { id: userId } },
-    // or create the author if missing:
-    // author: { connectOrCreate: { where: { email }, create: { email, password } } },
-  },
-});
-```
-
-Composite primary key:
-
-```ts
-await db.orders.update({
-  where: { id: orderId },
-  data: {
-    lines: { connect: [{ tenantId: "acme", lineNo: 1 }] },
-  },
-});
-```
-
-### Nested create on one-to-many
-
-```ts
-await db.posts.update({
-  where: { id: postId },
-  data: {
-    comments: {
-      create: [{ body: "Hi", author: { connect: { id: userId } } }],
-      connect: [{ id: commentId }],
-      disconnect: [{ id: oldCommentId }], // or `true` to unlink all
-      set: [{ id: commentId }],           // replace all links
-      delete: [{ id: commentId }],        // or `true` to delete all linked children
-    },
-  },
-});
-```
-
-### Many-to-many on create or update
-
-```ts
-await db.posts.update({
-  where: { id: postId },
-  data: {
-    tags: {
-      connect: [{ id: tagId }],
-      set: [{ id: tagId }],
-      connectOrCreate: [
-        { where: { slug: "orm" }, create: { slug: "orm", name: "ORM" } },
-      ],
-      delete: [{ id: tagId }],
-    },
-  },
-});
-```
-
-### Relation writes in updateMany
-
-`updateMany` applies scalar `SET` once, then nested writes per matched parent:
-
-```ts
-await db.posts.updateMany({
-  where: { published: true },
-  data: {
-    status: "archived",
-    tags: { connect: [{ id: tagId }] },
-  },
-});
-```
-
-## Operation order
-
-Within a single relation field, operations run in order: `delete` → `disconnect` → `set` → `connect` / `connectOrCreate` → `create`. Mixing `set` with `connect` or `create` is discouraged — `set` replaces the full link set.
-
-## Transactions
-
-## Interactive callback
-
-```ts
-await db.$transaction(async (tx) => {
-  const user = await tx.users.create({ data: { email: "a@b.com" } });
-  await tx.posts.create({
-    data: { title: "Hello", authorId: user.id },
-  });
-});
-```
-
-## Batch steps
-
-Sequential, one transaction:
-
-```ts
-const [user, post] = await db.$transaction([
-  (tx) => tx.users.create({ data: { email: "a@b.com" } }),
-  (tx) => tx.posts.create({ data: { title: "Hello" } }),
-]);
-```
-
-## Options
-
-```ts
-await db.$transaction(fn, {
-  isolationLevel: "Serializable", // ReadUncommitted | ReadCommitted | RepeatableRead | Serializable
-  readOnly: true,
-});
-```
-
-## Nested transactions
-
-Uses database savepoints on the same connection. A nested failure rolls back only that block; the outer transaction can continue. If that rollback succeeds but `RELEASE SAVEPOINT` fails, the savepoint is still open, so the outer transaction is aborted instead of committing. The nested block's original error is preserved.
-
-```ts
-await db.$transaction(async (tx) => {
-  await tx.users.create({ data: { email: "outer@example.com" } });
-
-  await tx.$transaction(async (nested) => {
-    await nested.posts.create({
-      data: { title: "Nested", body: "...", authorId: "user_1" },
-    });
-  }).catch(() => undefined);
-
-  // Outer writes are kept even if the nested block failed.
-});
-```
-
-Nested `$transaction` uses a savepoint on the same connection, not a new `BEGIN`. `readOnly` and `isolationLevel` are only valid on the outermost `$transaction`; passing them on a nested call throws.
-
-### SQLite
-
-SQLite has no `BEGIN READ ONLY` and no SQL isolation levels. Outer `$transaction` options map as follows:
-
-| Option | SQLite |
-|--------|--------|
-| `readOnly: true` | `PRAGMA query_only = ON` for the duration of the transaction (writes fail) |
-| `isolationLevel: "RepeatableRead"` or `"Serializable"` | `BEGIN IMMEDIATE` (reserved lock before the first statement) |
-| `isolationLevel: "ReadUncommitted"` or `"ReadCommitted"` | `BEGIN` (deferred; default) |
-| nested `$transaction` | `SAVEPOINT` — `readOnly` / `isolationLevel` are rejected |
-
-After the transaction commits or rolls back, `query_only` is turned off so later writes succeed.
-
-## Migrations
-
-## Commands
-
-| Command | Description |
-|---------|-------------|
-| `neoorm init` | Scaffold `neoorm.config.ts`, `schema.ts`, `.env.example` only (no codegen or migrations; run `neoorm migrate dev` after) |
-| `neoorm generate [--name <name>]` | Emit manifest, typed client, models, includes, and migrations (`--name` only when a migration is created) |
-| `neoorm migrate dev [--name <name>]` | Apply pending migrations (or record colliding CREATE TABLE files against the live schema), then generate a new one if `schema.ts` changed (`--name` only when a new migration is created) |
-| `neoorm migrate diff [--accept-data-loss] [--json]` | Preview the SQL a new migration would contain — no files written, no `--name` needed |
-| `neoorm migrate deploy` | Apply pending migrations (throws `migration_drift` if a pending `CREATE TABLE` targets a relation that already exists) |
-| `neoorm migrate status` | List applied vs pending migrations |
-| `neoorm migrate down [--steps N]` | Roll back the last N applied migrations (default 1) |
-| `neoorm migrate reset --force` | Drop the `public` schema (PostgreSQL) or all tables (SQLite / MySQL / MariaDB) and re-apply migrations (local dev) |
-| `neoorm db push` | Push the current `schema.ts` to the database (no migration file) |
-| `neoorm db pull` | Introspect the database into a schema file |
-
-## Generate outcomes
-
-`neoorm generate` always refreshes generated TypeScript files. It prints one of four outcomes:
-
-| Outcome | Meaning |
-|---------|---------|
-| Schema unchanged | Snapshot hash matches — no manifest or migration changes |
-| Client regenerated | Manifest changed but no database DDL needed |
-| Migration created | New `migrations/<timestamp>_<name>/migration.sql` written |
-| Migration blocked | Destructive or manual changes prevented writing SQL |
-
-Migration names are slugified (`Add Users` → `add_users`, capped at 50 chars) and prefixed with a timestamp so folders sort in apply order. `--name` is only needed when a migration is created: the CLI prompts on a TTY at that point (after pending migrations are applied in `dev`) and errors in non-interactive runs. Runs with no schema changes (client regeneration only) and pending-apply-only `dev` runs succeed without `--name` and never prompt. Older `*_migration` folders still apply in order.
-
-`migrate dev` holds its lock from before pending reconciliation through the optional name prompt, generation, and post-generation reconciliation/application.
-For the implementation ordering and regression coverage, see [the workflow guide](migrate-dev-workflow.md).
-
-When migration is blocked, the CLI explains why — for example unsupported type casts (`alter_column_type_manual`), enum value changes, or destructive drops. Re-run with `--accept-data-loss` to include destructive DDL:
+## Install and configure
 
 ```bash
-neoorm generate --name add_users --accept-data-loss
+bun add neoorm pg
+bun add -d @types/pg
 ```
-
-To inspect the SQL before naming the migration, preview it first (read-only, needs no `--name`):
-
-```bash
-neoorm migrate diff
-neoorm migrate diff --json
-```
-
-## Existing tables vs pending CREATE TABLE
-
-`generate` diffs `snapshot.json`. If that file is missing, the first migration is a full `CREATE TABLE` script. `migrate deploy` will not run that SQL when those relations already exist (for example after `db push`). It throws `migration_drift` before any user statement.
-
-`neoorm migrate dev` detects the same collision, diffs the live database to `schema.ts`, applies that catch-up SQL (often none, sometimes `ALTER`), records the pending files in `_neoorm_migrations` using the on-disk checksums, and writes `snapshot.json`. Destructive catch-up still requires `--accept-data-loss`. Empty databases still run `CREATE TABLE` as before.
-
-## Deploy locking and checksums
-
-`neoorm migrate deploy` serializes concurrent runs and records a SHA-256 checksum of each applied `migration.sql`:
-
-| Dialect | Lock |
-|---------|------|
-| PostgreSQL | `pg_advisory_xact_lock` on the deploy transaction |
-| SQLite | `BEGIN IMMEDIATE` around the whole deploy (after `PRAGMA foreign_keys = OFF`) |
-| MySQL | `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection |
-| MariaDB | `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection |
-
-The ledger table `_neoorm_migrations` stores `name`, a SHA-256 `checksum` of `migration.sql`, and `down_checksum` for `down.sql`. Deploy refuses a missing `migration.sql`, a null checksum, or a checksum that does not match the file. It also refuses a pending migration that sorts before one already applied, so an earlier file cannot run after a later one. `migrate down` runs `down.sql` only when its checksum matches the value stored at apply time.
-
-PostgreSQL and SQLite apply pending files inside the deploy lock transaction: if a later statement fails, none of that run's new ledger rows remain. MySQL and MariaDB cannot roll back InnoDB DDL (`CREATE TABLE`, `ALTER`, `CREATE INDEX`) — each statement autocommits. A failed file can leave tables without a matching `_neoorm_migrations` row. Recover locally with `neoorm migrate reset --force`, or in development with `neoorm migrate dev` catch-up. `GET_LOCK` is session-scoped and still serializes concurrent deploys; migration SQL does not run under a savepoint.
-
-## Status
-
-```bash
-neoorm migrate status
-```
-
-Shows applied migrations (with timestamps), pending folders on disk, and warnings for drift (applied in DB but missing on disk).
-
-## Reset
-
-```bash
-neoorm migrate reset --force
-```
-
-Drops the `public` schema (PostgreSQL) or all tables (SQLite, MySQL, and MariaDB) and re-applies all migrations from disk. Requires `--force`. Use `--skip-apply` to only drop without re-applying.
-
-PostgreSQL reset recreates the schema owned by the connecting role. It does not `GRANT ALL ON SCHEMA … TO PUBLIC`.
-
-## Rollback
-
-`down.sql` and `snapshot.before.json` are written automatically when `neoorm generate` or `neoorm migrate dev` creates a migration. The down SQL is the reverse schema diff (`next → prev`), with destructive changes accepted so rollbacks can drop columns or tables added in the forward migration.
-
-```bash
-neoorm migrate down
-neoorm migrate down --steps 2
-```
-
-Rolls back the most recently applied migration(s) by running each migration folder's `down.sql`, removing the ledger entry from `_neoorm_migrations`, and restoring `snapshot.json` from `snapshot.before.json`.
-
-Legacy migrations without `down.sql` cannot be rolled back — re-generate the migration or add `down.sql` manually.
-
-Migration folders are not deleted on rollback (same as Prisma). Re-run `neoorm migrate deploy` to re-apply rolled-back migrations.
-
-After rollback, `schema.ts` may still describe a newer schema than the restored snapshot; `neoorm migrate dev` may generate a new forward migration. `db push` and `migrate down` are independent — push ignores the migration ledger. `db push` compiles `schema.ts` (not `snapshot.json`) and updates `snapshot.json` after a successful push so a later `generate` does not emit DDL already applied to the database.
-
-For a full wipe during local development, use `neoorm migrate reset --force` instead.
-
-## Common errors
-
-NeoOrm surfaces structured errors with dialect-agnostic codes, optional subclasses for constraint violations, and fix suggestions. Catch them programmatically or read the CLI output after `neoorm generate` / query failures.
-
-## Error types
-
-- **`NeoOrmError`** — base class for all NeoOrm errors
-- **`NeoOrmSchemaError`** — schema compilation (`neoorm generate`) or migration failures
-- **`NeoOrmQueryError`** — query builder mistakes (compile phase) or database runtime failures
-- **Constraint subclasses** — `UniqueViolationError`, `ForeignKeyViolationError`, `NotNullViolationError`, `CheckViolationError`, `InvalidInputError`, `SchemaDriftError`
-- **`QueryCompileError`** — compile-time query builder mistakes (`phase: "compile"`)
-- **`NeoOrmDriverError`** — unclassified driver/SQL failures (`driver_error`)
-
-Every error exposes **`err.code`** (typed string) and **`err.context`** with `detail`, `suggestions`, and optional table/column metadata.
-
-```ts
-import {
-  UniqueViolationError,
-  ForeignKeyViolationError,
-  NeoOrmQueryError,
-  QueryErrorCode,
-  isUniqueViolation,
-} from "neoorm";
-
-try {
-  await db.users.create({ data: { email: "a@b.com" } });
-} catch (err) {
-  if (err instanceof UniqueViolationError) {
-    return { status: 409, column: err.context.columnTsName };
-  }
-  if (err instanceof ForeignKeyViolationError) {
-    return { status: 400 };
-  }
-  if (err instanceof NeoOrmQueryError) {
-    switch (err.code) {
-      case QueryErrorCode.not_null_violation:
-      case QueryErrorCode.invalid_input:
-        return { status: 400 };
-      default:
-        throw err;
-    }
-  }
-  throw err;
-}
-```
-
-Type guards (`isUniqueViolation`, `isQueryCompileError`, `isNeoOrmError`, …) are exported for bundle-boundary safety.
-
-## Query error codes
-
-Codes are **dialect-agnostic** — the same `unique_violation` code is used for PostgreSQL, SQLite, MySQL, and MariaDB.
-
-| Code | Subclass | Typical HTTP | When |
-|------|----------|--------------|------|
-| `unique_violation` | `UniqueViolationError` | 409 | Duplicate unique key |
-| `foreign_key_violation` | `ForeignKeyViolationError` | 400 | Missing parent row |
-| `not_null_violation` | `NotNullViolationError` | 400 | Required column null |
-| `check_violation` | `CheckViolationError` | 400 | Check/enum rejected |
-| `invalid_input` | `InvalidInputError` | 400 | Type mismatch (PG `22P02`) |
-| `relation_not_found` | `SchemaDriftError` | 500 | Table missing (PG `42P01`) |
-| `column_not_found` | `SchemaDriftError` | 500 | Column missing (PG `42703`) |
-| `empty_returning` | — | 500 | INSERT … RETURNING returned no row |
-| `connection_error` | — | 503 | `$connect` failed |
-| `driver_error` | `NeoOrmDriverError` | 500 | Unclassified driver/SQL failure |
-| `unknown_table` | `QueryCompileError` | 400 | Bad table accessor |
-| `unknown_column` | `QueryCompileError` | 400 | Bad column in where/select/omit/groupBy |
-| `unknown_relation` | `QueryCompileError` | 400 | Bad relation name on `with` or nested writes |
-| `invalid_args` | `QueryCompileError` | 400 | Unsupported where/having operator |
-| `invalid_nested_write` | `QueryCompileError` | 400 | Relation field is not a pure nested write bag |
-| `invalid_cursor` | `QueryCompileError` | 400 | Malformed or mismatched pagination cursor |
-| `unique_where_invalid` | `QueryCompileError` | 400 | unique where is not unique, or uses filter operators |
-| `where_required` | `QueryCompileError` | 400 | update/delete missing where |
-| `missing_primary_key` | `QueryCompileError` | 400 | Table or RETURNING row is missing a primary key |
-| `unsupported_operation` | `QueryCompileError` | 400 | Operator not supported on this dialect (e.g. SQLite `search`) |
-
-PostgreSQL SQLSTATE is preserved on `err.context.pgCode` when available.
-
-`findUnique` / `findFirst` return `null` when no row is found — they do not throw a not-found error.
-
-## Schema: use accessors, not SQL names
-
-Foreign keys and `many()` targets refer to **schema accessors** (the keys in `defineSchema({ ... })`), not SQL table names.
-
-```ts
-// Wrong — "server_members" is the SQL table name
-userId: fk("server_members")
-
-// Right — "serverMembers" is the accessor
-userId: fk("serverMembers")
-```
-
-If you see `Foreign key references unknown table accessor "server_members"`, check the suggestions block for the correct camelCase accessor.
-
-## Queries: use TypeScript column names
-
-Filters, `select`, `omit`, `orderBy`, `groupBy`, and `create`/`update` `data` use **TypeScript property names** from your schema, not SQL `snake_case` names. Unknown keys fail at compile time (`unknown_column`).
-
-```ts
-// Wrong
-db.users.findMany({ where: { created_at: { gt: date } } });
-
-// Right
-db.users.findMany({ where: { createdAt: { gt: date } } });
-```
-
-## Schema drift
-
-Runtime errors like missing tables/columns often mean the database is behind your schema:
-
-1. Run `neoorm migrate dev` (or `neoorm migrate deploy` in production)
-2. Regenerate the client with `neoorm generate`
-
-`NeoOrmQueryError` may include a **Migration** line with pending migration info when schema drift is detected.
-
-## After changing the schema
-
-Always regenerate after editing `schema.ts`:
-
-```bash
-neoorm generate
-```
-
-If migrations are enabled, create and apply them:
-
-```bash
-neoorm migrate dev
-```
-
-## CLI reference
-
-Commands that read `neoorm.config.ts` load `.env` from the current working directory first. A different value already in the environment wins. `$NAME` and `${NAME}` in values are expanded, including when that variable is already set to the raw `.env` line.
-
-## `neoorm init`
-
-Scaffold a new NeoOrm project.
-
-```
-neoorm init [options]
-```
-
-Creates `neoorm.config.ts`, `schema.ts`, and `.env.example` only — no codegen or migrations. Run `neoorm migrate dev` afterwards to generate the client and first migration.
-
-On a TTY, `neoorm init` opens a Clack wizard (provider, database URL, schema path, output directory). If any scaffold files already exist, it asks before overwriting. Ctrl+C cancels. Flags skip the matching step. In CI / non-TTY, it uses defaults and fails if files already exist unless `--force` is passed.
-
-Options:
-- `--provider <provider>` — `postgresql` (default), `sqlite`, `mysql`, or `mariadb`. `postgres` and `pg` are aliases of `postgresql`. If omitted on a TTY, prompts to choose.
-- `--database-url <url>` — override database URL / file path (default: `postgresql://postgres:postgres@localhost:5432/myapp` for postgres, `./dev.db` for sqlite, `mysql://root@localhost:3306/myapp` for mysql, `mariadb://root@localhost:3306/myapp` for mariadb). Control characters are rejected. Quotes, whitespace, and backslashes are escaped in `neoorm.config.ts` and `.env.example`. When the provider is sqlite, a non-SQLite `scheme://` URL is rejected.
-- `--schema <path>` — schema file path (default: `./schema.ts`). Must end in `.ts`, `.mts`, or `.cts`, stay inside the project directory, and must not be `neoorm.config.ts`.
-- `--out <dir>` — generated output directory (default: `./neoorm`). Must stay inside the project directory, and cannot be the project directory, the schema file, or `neoorm.config.ts`.
-- `--force` — overwrite existing scaffold files without confirming
-
-## `neoorm generate`
-
-Generate manifest, typed client, models, includes, and migrations from your schema. With `generate.zod` in config, also writes `out/zod.ts` (install `zod` `^4`; generate warns if it is missing). With `generate.typebox`, also writes `out/typebox.ts` (install `typebox` `^1`; generate warns if it is missing). With `generate.elysia`, also writes `out/elysia.ts` (install `elysia` `>=1.2`; generate warns if it is missing).
-
-```
-neoorm generate [options]
-```
-
-Options:
-- `-n, --name <name>` — migration name (e.g. `--name add_users`). Only needed when a migration is created: prompts on a TTY at that point, errors in CI. Folders are `<timestamp>_<slug>` with the slug capped at 50 chars. No-change runs (client regeneration only) and pending-apply-only `dev` runs never prompt and succeed without `--name`.
-- `--accept-data-loss` — include destructive DDL changes (column drops, type changes)
-
-## `neoorm migrate dev`
-
-Apply pending migrations, then generate a new migration if the schema changed. If a pending `CREATE TABLE` targets a relation that already exists, catch the live database up to `schema.ts` and record those files as applied instead of re-running the create.
-
-```
-neoorm migrate dev --name <name>
-```
-
-- `-n, --name <name>` — same as `generate`: only needed when `dev` creates a migration, prompts on a TTY at that point, errors in CI. Applying pending migrations never requires `--name`. Not used by `deploy`, `status`, `reset`, or `down`.
-
-## `neoorm migrate diff`
-
-Preview the migration SQL `generate` / `migrate dev` would write, without writing anything.
-
-```
-neoorm migrate diff [--accept-data-loss] [--json]
-```
-
-Read-only: diffs `schema.ts` against `snapshot.json` only. No database connection, no files written, and `--name` is never needed (ignored if passed). Shows the exact statements that would go into `migration.sql`, so you can inspect a change before naming it.
-
-- `--accept-data-loss` — include destructive DDL in the preview (by default destructive changes are reported as blocked, same as `generate`)
-- `--json` — print `{ schemaChanged, sql, blocked, destructiveBlocked, warnings }` instead of human-readable text
-
-Exit code is `1` when destructive changes would block the migration (mirrors `generate`), `0` otherwise. For already-written but unapplied migrations, use `migrate status`.
-
-## `neoorm migrate deploy`
-
-Apply all pending migrations. Throws `migration_drift` if a pending `CREATE TABLE` would hit an existing relation.
-
-```
-neoorm migrate deploy
-```
-
-## `neoorm migrate status`
-
-List applied vs pending migrations.
-
-```
-neoorm migrate status
-```
-
-Shows timestamps, pending folders on disk, and warnings for applied migrations missing on disk.
-
-## `neoorm migrate down`
-
-Roll back the most recently applied migration(s).
-
-```
-neoorm migrate down [--steps N]
-```
-
-- `--steps` — number of migrations to roll back (default: 1)
-
-Requires `down.sql` and `snapshot.before.json` in each migration folder (written automatically by `neoorm generate` and `neoorm migrate dev`).
-
-## `neoorm migrate reset`
-
-Drop the `public` schema (PostgreSQL) or all tables (SQLite, MySQL, and MariaDB) and re-apply all migrations.
-
-```
-neoorm migrate reset --force [--skip-apply]
-```
-
-- `--force` — required (safety guard)
-- `--skip-apply` — only drop, don't re-apply
-
-PostgreSQL: the connecting role owns the recreated schema. `PUBLIC` is not granted.
-
-## `neoorm seed`
-
-Run a seed script against the database inside a single transaction. Any failure rolls the whole seed back.
-
-```
-neoorm seed [--env <name>] [--file <path>]
-```
-
-- `--env <name>` — run `seeds/<name>.ts` (next to `schema.ts`) instead of `seed.ts`
-- `--file <path>` — run a specific seed file (wins over `--env` and config)
-
-Resolution order: `--file` → config `seed.file` → `seeds/<env>.ts` → `seed.ts`. The client is compiled from `schema.ts`, so seeding works on a fresh checkout with no codegen. Write idempotent seeds (`upsert`, `findOrCreate`, `createMany` with `skipDuplicates`) — re-runs are by convention, there is no seed ledger. See [Seeding](seeding.md).
-
-## `neoorm docs`
-
-Serve the NeoOrm documentation that ships with this package. A project's own `docs/` directory is not used. Raw HTML in the markdown is escaped.
-
-```
-neoorm docs [options]
-```
-
-Options:
-- `-p, --port <port>` — port to listen on (default: `7583`)
-- `-H, --host <host>` — host to bind (default: `127.0.0.1`)
-- `--open` — open the docs site in your default browser
-
-The sidebar includes a search box with live results across all documentation pages.
-
-## `neoorm studio`
-
-Browse and edit data in a local Studio UI (spreadsheet grid, SQL console, query playground, schema explorer, ER graph, migrate status).
-
-```
-neoorm studio [options]
-```
-
-Options:
-- `-p, --port <port>` — port to listen on (default: `7584`)
-- `-H, --host <host>` — host to bind (default: `127.0.0.1`)
-- `--open` — open Studio in your default browser
-- `--read-only` — block row mutations and SQL that writes, including `EXPLAIN` of a write and data-modifying CTEs
-- `--verbose` — log SQL statements executed by Studio
-- `--token <token>` — require this token for API access (generated automatically when binding a non-loopback host). The opened browser URL does not include it. Loopback still checks `Host` / `Origin` / `Content-Type` so other websites cannot call the API.
-- `--er-layout <path>` — enable team-shared ER layout stored at `<path>` (e.g. `./neoorm.er-layout.json`); `PUT` is blocked under `--read-only`
-
-See [Studio](studio.md) for features, keyboard shortcuts, and security notes.
-
-## `neoorm db push`
-
-Push the current `schema.ts` to the database without going through the migration ledger. You do not need to run `generate` first — push compiles the schema file you just saved. After a successful push, `snapshot.json` is updated so later `generate` does not emit the same DDL again.
-
-```
-neoorm db push
-```
-
-## `neoorm db pull`
-
-Introspect the database and write a schema file.
-
-```
-neoorm db pull
-```
-
-## Studio
-
-`neoorm studio` opens a local web UI for browsing and editing your data — a spreadsheet grid, a SQL console, a query playground, a schema explorer, an ER graph, and migrate status.
-
-```bash
-bunx neoorm studio --open
-```
-
-Studio reads `neoorm.config.ts` (after `.env`, like the other commands) and compiles `schema.ts` live, so the tables you see always match the schema file you just saved. If `schema.ts` does not compile, Studio falls back to `snapshot.json` and shows a banner. It connects with the datasource URL from your config — the connection string is never sent to the browser.
-
-## Data grid
-
-- Spreadsheet-like browsing with pagination, multi-column sort (Shift+click), column reorder (drag headers), column show/hide, and wrap/truncate.
-- Filters map to real NeoOrm `where` operators: strings (`contains`, `startsWith`, `endsWith`, `search`, insensitive via advanced JSON), numbers/dates (`gt`, `gte`, `lt`, `lte`, `in`), nulls, enums, JSON (`jsonContains`, `hasKey`, `path`), plus an advanced JSON box for relation filters (`some`/`every`/`none`), `AND`/`OR`/`NOT`.
-- Table-wide search runs `contains` across text-like columns.
-- Double-click a cell to edit. Edits are staged — press `Save` (or `⌘/Ctrl+S`) to write them, `Esc`-via-banner to discard. Cell editors are type-aware: booleans, enum selects, timestamps, JSON, arrays, UUID generation, `bytea` upload, decimals as strings.
-- Hidden columns (`.hidden()`) are visible in Studio but masked until you reveal them — useful for passwords and secrets, which are fetched with `includeHidden`.
-- `serial`/identity columns are omitted on create; `updatedAt` is read-only.
-- Foreign-key cells link to the referenced row. Trailing `View →` columns navigate has-many and many-to-many relations. Clicking a row opens a detail sheet with a Relations tab for nested writes (`connect`, `connectOrCreate`, `create`, `disconnect`, `set`, `delete`).
-- Select rows to copy as CSV, Markdown, JSON, or SQL `INSERT`s. Import CSV or JSON arrays (up to 5000 rows) with optional `skipDuplicates`. Export the current view in JSON, CSV, Markdown, or SQL. CSV cells that start with `=`, `+`, `-`, `@`, tab, or a carriage return are prefixed with `'` so a spreadsheet does not run them as formulas. Plain numbers such as `-12.50` are left unchanged.
-- Tables without a usable unique key are browse/create-only, and Studio tells you why.
-
-## SQL console
-
-Run parameterized SQL with dialect-aware highlighting and schema autocomplete (`⌘/Ctrl+Enter` to run). Params are a JSON array (`$1`/`$2` on Postgres/SQLite, `?` on MySQL). Optional `EXPLAIN` / `EXPLAIN ANALYZE`. Query history is kept locally.
-
-## Query playground
-
-Build `findMany`, `findFirst`, `findUnique`, `findById`, `count`, `exists`, `aggregate`, `groupBy`, and `paginate` calls visually — `where`, `with`, `orderBy`, `select`, cursors — run them through the same client your app uses, and copy any working query as TypeScript (`db.users.findMany({ … })`). `take` is capped at 500, the same limit as the data grid. `findMany` and `groupBy` use that cap when `take` is omitted.
-
-## Schema, ER, migrate
-
-- Schema explorer: columns, kinds, constraints, indexes (including partial `WHERE`), foreign keys, and relations per table. Read-only — schema changes belong in `schema.ts` plus `migrate dev`.
-- ER graph: tables as nodes, `1:1` / `1:n` / `n:n` edges, junction tables hidden by default. Click a node to open its data. Drag tables to rearrange — positions, the junction toggle, and the viewport (pan/zoom) persist in `localStorage` per schema. `Reset layout` restores the auto-grid; `Export`/`Import JSON` moves a layout between browsers.
-- Team-shared ER layout (opt-in): restart Studio with `neoorm studio --er-layout ./neoorm.er-layout.json`, switch Scope to `Team`, then `Push to team` / `Pull from team`. The file is committable so the whole team sees the same arrangement. Without the flag the server answers `404` and local layout still works.
-- Migrate status: applied, pending, and orphan migrations. Studio never applies, resets, or rolls back migrations — use the CLI.
-
-## Keyboard
-
-- `⌘/Ctrl+K` — command palette (jump to tables, views, actions)
-- `⌘/Ctrl+S` in the grid — save staged edits
-- `Esc` in the grid — discard staged edits
-- `⌘/Ctrl+R` in the grid — refresh rows
-- `Alt+N` in the grid — new row
-- `⌘/Ctrl+Enter` in SQL — run query
-
-Views are deep-linkable: `#/tables/users?where=…&orderBy=…&q=…`, `#/sql`, `#/query`, `#/schema[/table]`, `#/er`, `#/migrate`.
-
-## Security
-
-- Studio binds `127.0.0.1` by default with no auth token, like `neoorm docs`. Binding a non-loopback host generates a token printed in the terminal. `--open` does not put that token in the browser URL. Paste it into the token field; Studio stores it locally and sends it as a header, including for exports. A `?token=` query parameter is not accepted.
-- Every request must use a `Host` of loopback, the bind address, or (when listening on `0.0.0.0`/`::`) a literal IP on the listen port. API calls with an `Origin` must match the same allowlist. JSON bodies require `Content-Type: application/json`. Together this blocks website CSRF and DNS rebinding; a browser on another origin cannot run SQL or read rows.
-- `--read-only` blocks row mutations, imports, nested writes, and SQL that writes. `SELECT`, `EXPLAIN` of a read query, `PRAGMA`, `SHOW`, and `DESCRIBE` still work. `EXPLAIN` / `EXPLAIN ANALYZE` of a write, data-modifying `WITH` clauses, and `SELECT INTO` are rejected.
-- The browser never receives your datasource URL, and hidden columns stay masked until revealed.
-- Invalid parameters return 400 and oversized bodies return 413. Unexpected failures return a generic error, without filesystem paths or driver text.
-
-## Configuration
-
-The `neoorm.config.ts` file configures schema location, output directory, and datasource.
 
 ```ts
 // neoorm.config.ts
@@ -2816,58 +2583,49 @@ export default defineConfig({
   datasource: {
     provider: "postgresql",
     url: process.env.DATABASE_URL!,
-    schema: "public",
-    enum: "check",
+    // schema: "app",       // optional non-public schema
+    // enum: "native",      // "check" (default) | "union" | "native"
   },
 });
 ```
 
-CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. A value already in the environment wins when it is different from the `.env` line. The URL stored on the manifest / `snapshot.json` is only the fallback when `DATABASE_URL` is unset.
+## Connecting with a pool
 
-`$NAME` and `${NAME}` expand, including names defined later in the file and references whose values are themselves references. `${NAME:-default}` uses `default` only when `NAME` is unset; an empty value stays empty. `\$` is a literal `$`. Unset names become an empty string. A cycle is left as `${NAME}`. Bun loads `.env` on its own and will not replace a variable that is already set, so a `DATABASE_URL` that is still `postgresql://${POSTGRES_USER}:@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}` (or only partly expanded, with `${...}` left in the host) stays invalid and `pg` throws `Invalid URL`. NeoOrm expands that line itself. A `$` that should stay in the value (for example inside a password) has to be written `\$`.
-
-## Options
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `schema` | `string` | required | Path to the schema file |
-| `out` | `string` | required | Output directory for generated files |
-| `datasource.provider` | `"postgresql" \| "postgres" \| "sqlite" \| "mysql" \| "mariadb"` | required | Database provider. `"postgres"` is an alias of `"postgresql"`. |
-| `datasource.url` | `string` | required | Connection string (PostgreSQL / MySQL / MariaDB) or database file path / `:memory:` (SQLite) |
-| `datasource.schema` | `string` | `"public"` | PostgreSQL schema for migrations and queries (SQLite, MySQL, and MariaDB: not applicable) |
-| `datasource.enum` | `"check" \| "union" \| "native"` | `"check"` | How to store enum columns |
-| `generate.zod` | `boolean` | `false` | Emit Select/Create/Update Zod schemas to `out/zod.ts`. See [Zod schemas](zod.md). |
-| `generate.typebox` | `boolean` | `false` | Emit Select/Create/Update TypeBox schemas to `out/typebox.ts`. See [TypeBox schemas](typebox.md). |
-| `generate.elysia` | `boolean` | `false` | Emit Select/Create/Update Elysia `t` schemas to `out/elysia.ts`. See [Elysia schemas](elysia.md). |
-| `seed.file` | `string` | unset | Default seed file, project-root relative. CLI `--file` overrides it. See [Seeding](seeding.md). |
-| `seed.env` | `string` | unset | Default environment: runs `seeds/<env>.ts` next to the schema. CLI `--env` overrides it. |
-
-### Validation emit
-
-Set `generate.zod` to write `out/zod.ts`, `generate.typebox` to write `out/typebox.ts`, and/or `generate.elysia` to write `out/elysia.ts` on `neoorm generate` / `neoorm migrate dev`. Install `zod` (`^4`), `typebox` (`^1`), and/or `elysia` (`>=1.2`) in the app. If a printer is enabled and its peer is missing, generate still writes the file and warns. Codegen uses a library-agnostic IR; Zod, TypeBox 1.x, and Elysia `t` are the shipped printers. See [Zod schemas](zod.md), [TypeBox schemas](typebox.md), and [Elysia schemas](elysia.md).
-
-### SQLite
-
-Set `provider: "sqlite"` and `url` to a file path, a `file:` or `sqlite:` URI, or `":memory:"`. A `postgresql://`, `mysql://`, or other connection URL is rejected so it is not opened as a filename or silently dropped:
+Pass a connection string or an existing `pg.Pool` to the generated client:
 
 ```ts
-datasource: {
-  provider: "sqlite",
-  url: "./dev.db",
-},
+import { Pool } from "pg";
+import { createNeoOrmClientFromPool } from "neoorm";
+import { manifest } from "./neoorm/manifest.js";
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const db = createNeoOrmClientFromPool(manifest, pool);
 ```
 
-`datasource.schema` is PostgreSQL-only (ignored on SQLite, MySQL, and MariaDB). `datasource.enum: "native"` is PostgreSQL `CREATE TYPE` or MySQL/MariaDB column `ENUM`. See [SQLite](sqlite.md), [MySQL](mysql.md), and [MariaDB](mariadb.md).
+## Non-public schemas and multi-tenancy
 
-### Enum modes
+Set `datasource.schema` (e.g. `"app"`) to place tables, indexes, and native enums in a dedicated PostgreSQL schema. NeoORM creates the schema if missing and schema-qualifies index and enum DDL. Changing `datasource.schema` generates `ALTER TABLE … SET SCHEMA` and moves existing enum types with the tables.
 
-| Mode | SQL | DB enforcement |
-|------|-----|----------------|
-| `check` (default) | `TEXT` + `CHECK (...)` | yes |
-| `union` | `TEXT` | no (TypeScript union only) |
-| `native` | Postgres `CREATE TYPE ... AS ENUM` or MySQL/MariaDB column `ENUM` | yes |
+At runtime, `db.sql` and `db.execute` automatically qualify unqualified manifest table names with the configured tenant schema.
+
+## PostgreSQL-specific capabilities
+
+| Feature | How it works in NeoORM |
+|---------|------------------------|
+| **Arrays** | Native `TEXT[]`, `INTEGER[]`, `UUID[]`, and enum arrays with `has`, `hasEvery`, `hasSome` (`= ANY`, `@>`, `&&`) |
+| **JSONB** | Native `JSONB` with `jsonContains` (`@>`), `hasKey` (`?`), `hasAnyKeys`, `hasAllKeys`, and `path` (`#>` / `#>>`) |
+| **Ranges** | `int4Range()`, `int8Range()`, `numRange()`, `tsRange()`, `tstzRange()`, `dateRange()` (PostgreSQL-only) |
+| **Full-text search** | `tsvector()` + `.generated("to_tsvector(...)")` + GIN index + `searchTs` (`plain`, `phrase`, `websearch`) |
+| **Indexes** | `btree`, `gin`, `gist`, `brin`, `hash`, `bloom` (auto-adds `bloom` extension), expression keys, and partial `WHERE` |
+| **Native enums** | `datasource.enum: "native"` emits `CREATE TYPE` and `ALTER TYPE … ADD VALUE` |
+| **Extensions** | `defineSchema(tables, { extensions: ["uuid-ossp", "pg_trgm"] })`; plugins like [PostGIS](plugins.md) register their extensions automatically |
+| **DISTINCT ON** | `findMany({ distinct: ["email"], orderBy: { email: "asc" } })` |
+| **Migrations** | Transactional DDL under `pg_advisory_xact_lock`; full rollback on failure |
+| **Atomic findOrCreate** | Single-statement `INSERT … ON CONFLICT DO UPDATE` with `(xmax = 0)` |
 
 ## SQLite
+
+# SQLite
 
 SQLite is a first-class dialect for local development, testing, and single-file deployments. Everything in the schema DSL, codegen, migrations, and query client works against SQLite with no extra database server.
 
@@ -3003,6 +2761,8 @@ Everything else — relations, nested writes, cursor pagination, aggregates, `gr
 
 ## MySQL
 
+# MySQL
+
 MySQL 8.0+ is a first-class dialect via the optional `mysql2` driver. Schema DSL, codegen, migrations, and the query client work against MySQL the same way they do against PostgreSQL, with the storage and SQL differences below.
 
 PlanetScale, MySQL 5.7, and GIS/PostGIS are out of scope.
@@ -3083,7 +2843,7 @@ bunx neoorm migrate reset --force
 ```
 
 - Deploy lock is `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection.
-- InnoDB DDL autocommits. A failed `migrate deploy` can leave tables without a ledger row — use `migrate reset --force` locally or `migrate dev` catch-up. See [Migrations](migrations.md).
+- InnoDB DDL autocommits. `migrate deploy` records each committed statement in `_neoorm_migration_progress` and resumes there on the next run. See [Migrations](migrations.md).
 - `migrate reset` sets `FOREIGN_KEY_CHECKS=0`, drops all tables in the current database, then re-enables checks and re-applies migrations.
 - `db pull` introspects `information_schema` back into a schema file.
 
@@ -3133,13 +2893,15 @@ bunx neoorm migrate reset --force
 | `interval` / `inet` / `cidr` / range types | supported | rejected at schema compile |
 | `datasource.schema` | multi-schema | ignored (URL database) |
 
-`createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count inside a transaction and assumes consecutive autoincrement values.
+`createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count and assumes consecutive autoincrement values. `skipDuplicates` returns only rows that `INSERT IGNORE` actually wrote: the serial id range for `affectedRows`, or client-supplied primary keys that were not already present.
 
-Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based.
+Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based. `skip` without `take` is `LIMIT 18446744073709551615 OFFSET n`, because MySQL rejects a bare `OFFSET`.
 
 Everything else — relations, nested writes, cursor pagination, aggregates, `groupBy`, savepoint-based nested transactions — behaves the same as on PostgreSQL.
 
 ## MariaDB
+
+# MariaDB
 
 MariaDB 10.11 LTS is a first-class dialect via the optional official `mariadb` connector. Schema DSL, codegen, migrations, and the query client work the same way as PostgreSQL, with the storage and SQL differences below.
 
@@ -3221,7 +2983,7 @@ bunx neoorm migrate reset --force
 ```
 
 - Deploy lock is `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection.
-- InnoDB DDL autocommits. A failed `migrate deploy` can leave tables without a ledger row — use `migrate reset --force` locally or `migrate dev` catch-up. See [Migrations](migrations.md).
+- InnoDB DDL autocommits. `migrate deploy` records each committed statement in `_neoorm_migration_progress` and resumes there on the next run. See [Migrations](migrations.md).
 - `migrate reset` sets `FOREIGN_KEY_CHECKS=0`, drops all tables in the current database, then re-enables checks and re-applies migrations.
 - `db pull` introspects `information_schema`. MariaDB `JSON` columns are often `LONGTEXT` plus a `json_valid()` CHECK; NeoOrm maps those back to `jsonb()`.
 
@@ -3290,73 +3052,215 @@ Simple has-many includes (`with: { posts: true }`) on `findMany`, `findById`, an
 
 `createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count inside a transaction and assumes consecutive autoincrement values.
 
-Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based.
+Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based. `skip` without `take` is `LIMIT 18446744073709551615 OFFSET n`, because MariaDB rejects a bare `OFFSET`.
 
 Everything else — relations, nested writes, cursor pagination, aggregates, `groupBy`, savepoint-based nested transactions — behaves the same as on PostgreSQL.
 
-## Plugins
+## Cookbook
 
-## Built-in `id()` and `timestamps()`
+# Cookbook
+
+Focused, copy-paste recipes for common application patterns. For a complete runnable schema and query suite, see [`examples/blog/`](https://github.com/xmreur/neoorm/tree/main/examples/blog) and [`examples/postgis/`](https://github.com/xmreur/neoorm/tree/main/examples/postgis).
+
+## Auth login with `.hidden()` and `.strip()`
+
+Keep password hashes out of default queries, opt in during login, and strip sensitive fields before returning JSON:
 
 ```ts
-import { defineSchema, id, table, timestamps, uuid } from "neoorm/schema";
+// schema.ts
+users: table({
+  id: uuid().primary(),
+  email: text().notNull().unique(),
+  password: text().notNull().hidden(),
+  refreshToken: text(),
+  ...timestamps(),
+}),
+```
 
-export const schema = defineSchema({
-  users: table({
+```ts
+const user = await db.users.findFirst({
+  where: { email: input.email },
+  includeHidden: true,
+});
+
+if (!user || !verifyPassword(input.password, user.password)) {
+  throw new Error("Invalid credentials");
+}
+
+return user.strip({ refreshToken: true }); // plain object without password or refreshToken
+```
+
+See [Eager loading & projection](loading.md#sensitive-columns-hidden-and-api-responses-strip).
+
+## Soft-delete unique emails with partial indexes
+
+Allow re-registering an email after an account is soft-deleted, while keeping `findUnique` and `upsert` working on active accounts:
+
+```ts
+users: table(
+  {
     id: uuid().primary(),
-    ...timestamps(),
-  }),
-  posts: table({
-    id: id(), // TEXT PK with {prefix}_{uuid}
-    title: text().notNull(),
-  }),
+    email: text().notNull(),
+    deleted: bool().notNull().default(false),
+  },
+  (t) => [t.unique(t.email).where({ deleted: false })],
+),
+```
+
+```ts
+// Automatically applies `AND "deleted" = false`
+const active = await db.users.findUnique({ where: { email: "ada@example.com" } });
+```
+
+See [Partial indexes](schema.md#partial-indexes).
+
+## Cursor-paginated feed with nested authors
+
+Use keyset pagination for infinite scroll and feeds, encoding cursors for HTTP query params:
+
+```ts
+import { decodeCursor, encodeCursor } from "neoorm";
+
+const after = query.cursor ? decodeCursor(query.cursor) : undefined;
+
+const page = await db.posts.paginate({
+  where: { published: true },
+  orderBy: { createdAt: "desc" },
+  take: 20,
+  ...(after ? { after } : {}),
+  omit: { body: true },
+  with: {
+    author: { select: { id: true, name: true } },
+    _count: { comments: true },
+  },
+});
+
+return {
+  items: page.items,
+  nextCursor: page.nextCursor ? encodeCursor(page.nextCursor) : null,
+  hasMore: page.hasMore,
+};
+```
+
+See [Cursor pagination](filters.md#cursor-pagination).
+
+## Create a post with tags in one call
+
+Connect an existing author and upsert tags via `connectOrCreate` inside a single call:
+
+```ts
+const post = await db.posts.create({
+  data: {
+    title: "Typed SQL without the ceremony",
+    body: "…",
+    published: true,
+    author: { connect: { id: authorId } },
+    tags: {
+      connectOrCreate: [
+        { where: { slug: "orm" }, create: { slug: "orm", name: "ORM" } },
+        { where: { slug: "sql" }, create: { slug: "sql", name: "SQL" } },
+      ],
+    },
+  },
+  with: { author: true, tags: true },
 });
 ```
 
-## PostGIS
+See [Nested writes](relations.md).
+
+## Transactional checkout with savepoints
+
+Wrap multi-table writes in `$transaction`, using a nested savepoint when an optional step should not abort the outer work:
+
+```ts
+await db.$transaction(async (tx) => {
+  const order = await tx.orders.create({
+    data: { userId, totalCents: 4900 },
+    returnCreated: true,
+  });
+
+  await tx
+    .$transaction(async (sp) => {
+      await sp.auditEvents.create({
+        data: { kind: "order.created", refId: order.id },
+      });
+    })
+    .catch(() => undefined); // roll back savepoint only
+});
+```
+
+See [Transactions](transactions.md).
+
+## Full-text search on PostgreSQL
+
+Store a generated `tsvector` column, index it with GIN, and query it with `searchTs`:
+
+```ts
+docs: table(
+  {
+    id: id(),
+    title: text().notNull(),
+    searchDoc: tsvector().notNull().generated("to_tsvector('english', title)"),
+  },
+  (t) => [index(t.searchDoc).using("gin")],
+),
+```
+
+```ts
+const hits = await db.docs.findMany({
+  where: {
+    searchDoc: { searchTs: { query: "typed sql", parser: "websearch" } },
+  },
+});
+```
+
+See [Full-text search](schema.md#full-text-search) and [Filters & aggregates](filters.md#column-filters).
+
+## Nearby places with PostGIS
 
 ```ts
 import "neoorm/plugins/postgis";
-import { geometry, point } from "neoorm/plugins/postgis";
+import { geometry } from "neoorm/plugins/postgis";
 
 places: table({
-  id: uuid().primary(),
+  id: id(),
+  name: text().notNull(),
   location: geometry({ subtype: "Point", srid: 4326 }).notNull(),
-  boundary: point({ srid: 4326 }),
 }),
 ```
 
-`srid` requires a whitelisted `subtype`. PostGIS typmod is `geometry(Point,4326)`, not `geometry(4326)`. Use `subtype: "Geometry"` to fix SRID without constraining the type. Allowed subtypes include `Point`, `LineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`, and `Geometry`, optionally with `Z`, `M`, or `ZM` (e.g. `PointZ`).
-
-Spatial `where` operators: `intersects`, `within`, `dWithin`. Importing `neoorm/plugins/postgis` merges those keys into `WhereInput` for spatial columns.
-
-## Citext
-
 ```ts
-import { citext, table } from "neoorm/schema";
-
-users: table({
-  email: citext().notNull().unique(),
-}),
+const nearby = await db.places.findMany({
+  where: {
+    location: {
+      dWithin: {
+        geometry: { type: "Point", coordinates: [-122.4, 37.8] },
+        distance: 1000,
+      },
+    },
+  },
+});
 ```
 
-## Custom plugins
+See [Plugins](plugins.md).
 
-See the plugin registry source for `ColumnTypePlugin` and `NeoOrmPlugin` interfaces.
-
-Column types may implement `columnValidation(col)` returning a validator-neutral IR node (`{ kind: "string" }`, `{ kind: "enum", values }`, GeoJSON `object` / `union`, and so on). Zod, TypeBox, and Elysia codegen print that IR. Omit the hook to fall back to `unknown`.
-
-To type `where` operators, augment `PluginColumnWhereOperators` on `neoorm/schema` with your column kind:
+## Slow-query logging
 
 ```ts
-declare module "neoorm/schema" {
-  interface PluginColumnWhereOperators {
-    myKind: { overlaps?: string };
-  }
-}
+const db = createNeoOrmClient(manifest, {
+  afterQuery: ({ sql, durationMs }) => {
+    if (durationMs > 50) {
+      console.warn(`slow ${durationMs.toFixed(1)}ms`, sql);
+    }
+  },
+});
 ```
+
+See [Raw SQL & logging](raw-sql.md#logging-sql).
 
 ## API docstring conventions
+
+# API docstring conventions
 
 Contributor guide for TSDoc on NeoOrm public exports. Docstrings appear in IDE hovers and emitted `.d.ts` files.
 
@@ -3396,160 +3300,7 @@ Each entry barrel starts with:
 
 ## Do not
 
-- Duplicate full [docs/](.) prose into comments.
+- Duplicate full [docs](getting-started.md) prose into comments.
 - Document generated client output under `neoorm/client`.
 - Add runtime behavior changes alongside docstrings.
-
-## `migrate dev` Workflow
-
-This guide records the workflow contract and the implementation changes behind `neoorm migrate dev`. The refactor preserves the command's migration order and user-visible output timing.
-
-## Runtime contract
-
-`runMigrateDev` derives `migrationsDir` from `outDir` and runs the complete sequence inside `withMigrateDevLock`:
-
-1. Read the snapshot, compile the target schema, reconcile pending `CREATE TABLE` migrations against the live database, then apply remaining pending migrations.
-2. Generate from the current schema. If generation fails with the existing missing-migration-name error, no explicit name was supplied, and the CLI provided an interactive prompt callback, ask once and retry once. Other errors propagate unchanged. If generation needs no migration, it does not prompt.
-3. Emit the generation summary and warnings, then reconcile a newly written migration against existing tables or apply it when reconciliation did not record it.
-4. Return whether destructive changes were blocked; the CLI sets `process.exitCode` after the workflow completes.
-
-The lock covers snapshot reading, both reconciliation/deployment phases, generation, and the optional prompt. Progress events keep the CLI output at the same stage as before: pending-migration output precedes a possible prompt, while generation output precedes post-generation reconciliation/application.
-
-## File-by-file changes
-
-### `src/migrate/dev-workflow.ts`
-
-- **Before:** The ordered `migrate dev` sequence had no dedicated workflow module; the CLI path coordinated it.
-- **After:** `runMigrateDev` owns snapshot reading, initial reconciliation/deployment, generation, the optional one-shot prompt/retry, and post-generation reconciliation/deployment. A typed progress-event union reports completed stages, while existing migration and code-generation helpers remain responsible for their work. The migration directory is derived from `outDir`.
-- **Why it is useful:** The lock scope and ordering have one owner, and the workflow can be tested through a small interface without a CLI/TTY harness.
-
-### `src/bin/neoorm.ts`
-
-- **Before:** The CLI command path contained the `migrate dev` orchestration alongside the separate `migrate deploy` path.
-- **After:** `migrate dev` calls `runMigrateDev`, adapts its progress events to the existing console output, supplies the prompt callback only for interactive runs, and handles the returned destructive-blocked status. `migrate deploy` remains on its separate path.
-- **Why it is useful:** Terminal interaction and presentation stay in the CLI, while moving orchestration does not delay or reorder output around the prompt.
-
-### `src/codegen/generate.ts`
-
-- **Before:** The missing-migration-name predicate lived in the CLI even though both regular `generate` and `migrate dev` use it.
-- **After:** The same predicate lives beside `missingMigrationNameError` in the code-generation module and is shared by both callers.
-- **Why it is useful:** There is one definition of the narrow prompt-eligibility check; its error conditions are unchanged, not broadened into general error handling.
-
-### `test/migrate-dev-workflow.test.ts`
-
-- **Before:** Existing tests covered migration, generation, and lock helpers separately, but not their ordering at the workflow boundary.
-- **After:** Real in-memory SQLite tests verify that a pending migration is applied and the lock remains held when the controlled name prompt runs, and that an unchanged schema completes without prompting or creating another migration.
-- **Why it is useful:** The regression coverage checks observable database state and timing rather than mocked helper forwarding or CLI wiring.
-
-### `docs/migrations.md`
-
-- **Before:** The migration guide described command behavior but did not state the full `migrate dev` lock interval.
-- **After:** It documents that the lock starts before pending reconciliation and remains held through the optional name prompt, generation, and post-generation reconciliation/application; it links to this implementation guide.
-- **Why it is useful:** Readers can reason about concurrency and prompt timing from the documented contract.
-
-### `llms-full.txt`
-
-- **Before:** The generated documentation aggregate did not include the updated lock-lifetime note or this guide.
-- **After:** Regeneration mirrors the migration-guide update and includes the new workflow page.
-- **Why it is useful:** The aggregate stays aligned with the source documentation instead of presenting stale workflow details.
-
-### `examples/blog/seed.ts`
-
-- **Before:** The schema was imported as a runtime value even though it was used only for a type.
-- **After:** The import is type-only.
-- **Why it is useful:** TypeScript erases the import from emitted JavaScript, and lint no longer reports the type-only usage.
-
-### `docs/migrate-dev-workflow.md`
-
-- **Before:** There was no durable, file-by-file record of the workflow ownership, preserved behavior, and verification.
-- **After:** This page records the execution contract, concrete before/after changes, and their rationale.
-- **Why it is useful:** Future maintenance can distinguish an ownership refactor from an intended behavior change.
-
-## Preserved behavior and scope
-
-- Pending migrations are reconciled and applied before a missing name can be requested.
-- The prompt is limited to the existing missing-name condition and is attempted at most once; unchanged schemas do not prompt.
-- The migrate-dev lock remains held during the prompt and until post-generation reconciliation/application finishes.
-- The existing second schema compilation remains; this change does not optimize it.
-- `migrate deploy` keeps its separate execution path.
-
-## Verification
-
-The implementation verification below was recorded before this documentation continuation; it was not rerun as part of the documentation-only changes:
-
-- `bun run build` — passed.
-- `bun run test` — 128 files passed, 4 skipped; 1,215 tests passed, 42 skipped.
-- `bun run typecheck` and `bun run lint` — passed; lint was clean.
-- Focused migration suites — 4 files and 34 tests passed.
-- CLI fixture smoke — `migrate dev --name initial`, a no-name no-op `migrate dev`, and a no-op `migrate deploy` each exited 0; the SQLite database had the expected table and one applied ledger entry.
-
-The generated documentation is refreshed with `bun run docs:llms` after editing this page.
-
-## Seeding
-
-`neoorm seed` runs a seed script against the database inside a single transaction. Any failure rolls the whole seed back, so failed runs are safe to retry.
-
-```
-neoorm seed [--env <name>] [--file <path>]
-```
-
-## Seed files
-
-By convention the seed lives next to the schema as `seed.ts` and exports a `seed(db)` function. `db` is a transaction-scoped client, so every write in the file is atomic:
-
-```ts
-// seed.ts
-import type { TransactionClient } from "neoorm";
-import { schema } from "./schema.js";
-
-export async function seed(db: TransactionClient<typeof schema._tables>) {
-	await db.users.upsert({
-		where: { email: "admin@example.com" },
-		create: { email: "admin@example.com", name: "Admin" },
-		update: {},
-	});
-	await db.tags.createMany({
-		data: [
-			{ slug: "news", name: "News" },
-			{ slug: "guides", name: "Guides" },
-		],
-		skipDuplicates: true,
-	});
-}
-```
-
-Annotating with `TransactionClient<typeof schema._tables>` gives fully typed repositories — the same types as the generated client. A default-exported function works too, and `SeedContext` from `neoorm` is available for manifest-agnostic helpers.
-
-## Environments
-
-`--env <name>` runs `seeds/<name>.ts` instead of `seed.ts`:
-
-```bash
-neoorm seed --env dev
-neoorm seed --file ./seeds/manual.ts
-```
-
-`--file` wins over `--env`, and both win over config (see below).
-
-## Idempotency
-
-Seeds are re-run by convention — there is no seed ledger. Write seeds so running them twice is safe: `upsert`, `findOrCreate`, and `createMany({ skipDuplicates: true })` are the building blocks. The transaction guarantees all-or-nothing per run, not across runs.
-
-## Configuration
-
-Pin defaults in `neoorm.config.ts` (CLI flags override them):
-
-```ts
-export default defineConfig({
-	// ...
-	seed: { env: "dev", file: "./seeds/base.ts" },
-});
-```
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `seed.file` | `string` | Default seed file, project-root relative |
-| `seed.env` | `string` | Default environment, runs `seeds/<env>.ts` next to the schema |
-
-See [Configuration](configuration.md) for the full config reference.
 

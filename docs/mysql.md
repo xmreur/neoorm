@@ -1,3 +1,10 @@
+---
+title: MySQL
+description: MySQL 8 setup, type mapping, and limitations.
+group: dialects
+order: 30
+---
+
 # MySQL
 
 MySQL 8.0+ is a first-class dialect via the optional `mysql2` driver. Schema DSL, codegen, migrations, and the query client work against MySQL the same way they do against PostgreSQL, with the storage and SQL differences below.
@@ -80,7 +87,7 @@ bunx neoorm migrate reset --force
 ```
 
 - Deploy lock is `GET_LOCK('neoorm.migrate.<db>', timeout)` / `RELEASE_LOCK` on the deploy connection.
-- InnoDB DDL autocommits. A failed `migrate deploy` can leave tables without a ledger row — use `migrate reset --force` locally or `migrate dev` catch-up. See [Migrations](migrations.md).
+- InnoDB DDL autocommits. `migrate deploy` records each committed statement in `_neoorm_migration_progress` and resumes there on the next run. See [Migrations](migrations.md).
 - `migrate reset` sets `FOREIGN_KEY_CHECKS=0`, drops all tables in the current database, then re-enables checks and re-applies migrations.
 - `db pull` introspects `information_schema` back into a schema file.
 
@@ -130,8 +137,8 @@ bunx neoorm migrate reset --force
 | `interval` / `inet` / `cidr` / range types | supported | rejected at schema compile |
 | `datasource.schema` | multi-schema | ignored (URL database) |
 
-`createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count inside a transaction and assumes consecutive autoincrement values.
+`createMany` is a multi-value `INSERT` plus `affectedRows` and does not use `RETURNING`. `createManyAndReturn` for serial primary keys uses `LAST_INSERT_ID()` plus row count and assumes consecutive autoincrement values. `skipDuplicates` returns only rows that `INSERT IGNORE` actually wrote: the serial id range for `affectedRows`, or client-supplied primary keys that were not already present.
 
-Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based.
+Offset pages (`findMany({ take, skip })`) are `LIMIT`/`OFFSET`; `paginate` stays cursor-based. `skip` without `take` is `LIMIT 18446744073709551615 OFFSET n`, because MySQL rejects a bare `OFFSET`.
 
 Everything else — relations, nested writes, cursor pagination, aggregates, `groupBy`, savepoint-based nested transactions — behaves the same as on PostgreSQL.

@@ -51,6 +51,8 @@ export type ManifestColumn = {
 	uniqueConstraintName?: string;
 	storageSqlType?: string;
 	checkExpression?: string;
+	/** Stored `GENERATED ALWAYS AS` expression. Distinct from serial `generated`. */
+	generatedExpression?: string;
 	generated?: boolean;
 	/** Structured CHECK helper values for validation emit. Ignored by migration diffs. */
 	checkMin?: number | string;
@@ -114,7 +116,14 @@ export type ManifestManyToMany = {
 	inverse: string;
 };
 
-export type IndexMethod = "btree" | "hash" | "gin" | "gist" | "brin" | "bloom";
+export type IndexMethod =
+	| "btree"
+	| "hash"
+	| "gin"
+	| "gist"
+	| "brin"
+	| "bloom"
+	| "fulltext";
 
 export type ManifestIndexKey = {
 	sqlName?: string;
@@ -149,12 +158,17 @@ export type ManifestTable = {
 export type Manifest = {
 	version: 1;
 	provider?: DatabaseProvider;
+	/** In-memory CLI connection string. Never written to generated files. */
 	url?: string;
+	/** SQLite file path or `:memory:`. Not a connection URL. */
+	sqlitePath?: string;
 	tables: Record<string, ManifestTable>;
 	manyToMany: ManifestManyToMany[];
 	extensions?: string[];
 	enumMode?: "check" | "union" | "native";
 	enumTypes?: Record<string, ManifestEnumType>;
+	/** Modules the generated client imports so column plugins register before queries run. */
+	pluginModules?: string[];
 };
 
 export type CompiledQuery = {
@@ -191,6 +205,10 @@ export type ColumnAlter = {
 	setUnique?: boolean;
 	dropUniqueConstraint?: string;
 	setCheckExpression?: string | null;
+	/** Next stored expression, or `null` when generation is removed. */
+	setGeneratedExpression?: string | null;
+	/** Previous column had a check. MySQL/MariaDB drop that named check before replacing it. */
+	dropCheck?: boolean;
 };
 
 export type FkChange = {
@@ -214,9 +232,19 @@ export type TableDiff = {
 	addColumns?: ManifestColumn[];
 	dropColumns?: string[];
 	renameColumns?: Array<{ from: string; to: string }>;
+	/** Previous SQL name when the accessor stayed and the table was renamed. */
+	renameFromSqlName?: string;
+	/** Previous PostgreSQL schema when the table moves with SET SCHEMA. */
+	moveFromSchema?: string;
 	alterColumns?: ColumnAlter[];
 	addIndexes?: ManifestIndex[];
 	dropIndexes?: string[];
+	/** Same index shape, different SQL name (table renames change `{table}_{keys}_idx`). */
+	renameIndexes?: Array<{
+		from: string;
+		to: string;
+		index: ManifestIndex;
+	}>;
 	fkChanges?: FkChange[];
 	manifest?: Manifest;
 };
@@ -227,6 +255,8 @@ export type DestructiveChangeKind =
 	| "alter_column_type"
 	| "alter_column_type_manual"
 	| "alter_enum_manual"
+	| "add_column_not_null"
+	| "set_not_null"
 	| "drop_index"
 	| "drop_fk"
 	| "alter_primary_key";
@@ -266,7 +296,16 @@ export type Dialect = {
 	emitCreateSchema(schema: string | undefined): string;
 	emitCreateEnumTypes(
 		enumTypes: Record<string, { values: readonly string[] }>,
+		schemaName?: string,
 	): string[];
+	/** Postgres `ALTER TYPE … ADD VALUE`. Null when the dialect has no enum type. */
+	emitAddEnumValue(
+		typeName: string,
+		value: string,
+		schemaName?: string,
+	): string | null;
+	/** Postgres `DROP TYPE`. Null when the dialect has no enum type. */
+	emitDropEnumType(typeName: string, schemaName?: string): string | null;
 	emitCreateTable(table: ManifestTable, options?: CreateTableOptions): string;
 	emitDropTable(table: ManifestTable): string;
 	emitCreateIndex(
@@ -274,7 +313,11 @@ export type Dialect = {
 		index: ManifestIndex,
 		manifest?: Manifest,
 	): string;
-	emitDropIndex(indexName: string, tableSqlName?: string): string;
+	emitDropIndex(
+		indexName: string,
+		tableSqlName?: string,
+		schemaName?: string,
+	): string;
 	emitDropConstraint(tableSqlName: string, constraintName: string): string;
 	emitAlterTable(table: ManifestTable, diff: TableDiff): string[];
 	emitAlterColumn(
@@ -312,5 +355,7 @@ export type Dialect = {
 	): string;
 	jsonBuildObjectExpr(entries: string[]): string;
 	jsonAggExpr(expr: string): string;
+	/** Aggregate `expr` in `orderBy` order. `orderBy` is the sort list without the ORDER BY keyword. */
+	jsonAggOrderedExpr(expr: string, orderBy: string): string;
 	jsonAggFilterExpr(expr: string, predicate: string): string;
 };

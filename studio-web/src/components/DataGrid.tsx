@@ -6,6 +6,8 @@ import {
 	formatCell,
 	isTextKind,
 	navigationWhere,
+	qualifiedSqlTable,
+	quoteSqlIdent,
 	StudioApiError,
 	type StudioColumnMeta,
 	type StudioMetaResponse,
@@ -66,16 +68,27 @@ const JSON_OPS = [
 	"isNull",
 	"isNotNull",
 ];
+const ARRAY_OPS = [
+	"has",
+	"hasEvery",
+	"hasSome",
+	"equals",
+	"isNull",
+	"isNotNull",
+];
 
 function opsFor(column: StudioColumnMeta): string[] {
 	if (column.kind === "bool") return ENUM_OPS;
 	if (column.kind === "json" || column.kind === "jsonb") return JSON_OPS;
 	if (
-		column.kind === "enum" ||
-		column.kind.endsWith("Array") ||
+		column.kind === "textArray" ||
+		column.kind === "intArray" ||
+		column.kind === "uuidArray" ||
 		column.kind === "enumArray"
-	)
-		return ENUM_OPS;
+	) {
+		return ARRAY_OPS;
+	}
+	if (column.kind === "enum") return ENUM_OPS;
 	if (
 		isTextKind(column.kind) ||
 		column.kind === "timestamp" ||
@@ -104,6 +117,31 @@ function parseFilterValue(
 		insensitive && isTextKind(column.kind)
 			? { ...predicate, mode: "insensitive" }
 			: predicate;
+	if (op === "has") {
+		if (column.kind === "intArray") {
+			const n = Number(trimmed);
+			return { has: Number.isFinite(n) ? n : trimmed };
+		}
+		return { has: trimmed };
+	}
+	if (op === "hasEvery" || op === "hasSome") {
+		let items: unknown[];
+		try {
+			const parsed = JSON.parse(
+				trimmed.startsWith("[") ? trimmed : `[${trimmed}]`,
+			) as unknown;
+			items = Array.isArray(parsed) ? parsed : [trimmed];
+		} catch {
+			items = trimmed.split(",").map((part) => part.trim());
+		}
+		if (column.kind === "intArray") {
+			items = items.map((item) => {
+				const n = Number(item);
+				return Number.isFinite(n) ? n : item;
+			});
+		}
+		return { [op]: items };
+	}
 	if (op === "in") {
 		try {
 			const parsed = JSON.parse(
@@ -371,6 +409,9 @@ export function DataGrid({
 	const [hiddenCols, setHiddenCols] = useState<string[]>([]);
 	const [colOrder, setColOrder] = useState<string[] | null>(null);
 	const [selected, setSelected] = useState<Set<string>>(new Set());
+	const [exportFormat, setExportFormat] = useState<
+		"json" | "csv" | "md" | "sql"
+	>("json");
 	const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>(
 		{},
 	);
@@ -646,6 +687,13 @@ export function DataGrid({
 				"text/markdown",
 			);
 		} else {
+			const quote = (name: string): string =>
+				quoteSqlIdent(meta.dialect, name);
+			const tableName = qualifiedSqlTable(
+				meta.dialect,
+				mustTable().sqlName,
+				meta.pgSchema,
+			);
 			const lines = picked.map((r) => {
 				const vals = cols.map((c) => {
 					const v = r[c];
@@ -656,7 +704,15 @@ export function DataGrid({
 						return String(v);
 					return `'${(JSON.stringify(v) ?? "").replaceAll("'", "''")}'`;
 				});
-				return `INSERT INTO "${mustTable().sqlName}" (${cols.map((c) => `"${mustTable().columns.find((col) => col.tsName === c)?.sqlName ?? c}"`).join(", ")}) VALUES (${vals.join(", ")});`;
+				const sqlCols = cols
+					.map((c) =>
+						quote(
+							mustTable().columns.find((col) => col.tsName === c)
+								?.sqlName ?? c,
+						),
+					)
+					.join(", ");
+				return `INSERT INTO ${tableName} (${sqlCols}) VALUES (${vals.join(", ")});`;
 			});
 			download(`${accessor}.sql`, `${lines.join("\n")}\n`, "text/plain");
 		}
@@ -867,10 +923,36 @@ export function DataGrid({
 					</>
 				) : null}
 				<div className="ml-auto flex items-center gap-1.5">
+					<Select
+						value={exportFormat}
+						onChange={(e) =>
+							setExportFormat(
+								e.target.value as "json" | "csv" | "md" | "sql",
+							)
+						}
+						aria-label="Export format"
+					>
+						<option value="json">JSON</option>
+						<option value="csv">CSV</option>
+						<option value="md">Markdown</option>
+						<option value="sql">SQL</option>
+					</Select>
 					<Button
 						variant="outline"
 						size="sm"
-						onClick={() => void downloadExport(accessor, "json")}
+						onClick={() =>
+							void downloadExport(accessor, exportFormat, {
+								...(where
+									? { where: JSON.stringify(where) }
+									: {}),
+								...(Object.keys(orderBy).length > 0
+									? { orderBy: JSON.stringify(orderBy) }
+									: {}),
+								...(search.trim() ? { q: search.trim() } : {}),
+								take,
+								skip,
+							})
+						}
 					>
 						Export
 					</Button>
@@ -1147,12 +1229,13 @@ export function DataGrid({
 											<tr
 												key={key}
 												className={cn(
-													"border-b border-border hover:bg-accent/40",
-													isSelected &&
-														"bg-accent/60",
-													Object.keys(rowEdits)
-														.length > 0 &&
-														"bg-accent/30",
+													"border-b border-border",
+													isSelected
+														? "bg-accent/60"
+														: Object.keys(rowEdits)
+																	.length > 0
+															? "bg-accent/30 hover:bg-accent/45"
+															: "hover:bg-secondary/60",
 												)}
 												onClick={() =>
 													setSheetRow({
@@ -1536,7 +1619,7 @@ function ColumnMenu({
 				Columns
 			</Button>
 			{open ? (
-				<span className="absolute left-0 top-8 z-20 flex max-h-72 w-56 flex-col gap-1 overflow-auto rounded-md border border-border bg-popover p-2 shadow-xl">
+				<span className="studio-overlay absolute left-0 top-8 z-20 flex max-h-72 w-56 flex-col gap-1 overflow-auto rounded-md border border-border bg-popover p-2">
 					<Button
 						variant="ghost"
 						size="sm"

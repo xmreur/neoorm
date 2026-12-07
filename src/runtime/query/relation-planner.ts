@@ -1,5 +1,10 @@
+import { relationFkPairs } from "../../dialect/fk.js";
 import { postgresDialect } from "../../dialect/postgres.js";
-import { isMariadbDialect } from "../../dialect/resolve.js";
+import {
+	isMariadbDialect,
+	isMysqlDialect,
+	isMysqlFamilyDialect,
+} from "../../dialect/resolve.js";
 import type {
 	Dialect,
 	Manifest,
@@ -13,7 +18,9 @@ import {
 	buildSelectColumns,
 	columnsForOutput,
 	compileOrderBy,
+	compileOrderByItems,
 	compileWhere,
+	MYSQL_FAMILY_MAX_LIMIT,
 	normalizeLimitOffset,
 	normalizeSelectColumns,
 	type OrderByInput,
@@ -299,8 +306,10 @@ function canInlineCount(
 	relationName: string,
 ): boolean {
 	if (findM2M(manifest, parentTable.accessor, relationName)) return false;
+	if (parentTable.primaryKey.length !== 1) return false;
 	const relation = findRelation(parentTable, relationName);
-	return relation?.cardinality === "many";
+	if (relation?.cardinality !== "many") return false;
+	return relationFkPairs(relation).length === 1;
 }
 
 function isSimpleCountSpec(spec: RelationCountSpec): boolean {
@@ -419,6 +428,11 @@ function tryBuildHasManyAggregatePlan(
 	manifestIndex?: ManifestIndex,
 ): HasManyAggregatePlan | undefined {
 	if (chains.length === 0) return undefined;
+	if (parentTable.primaryKey.length !== 1) return undefined;
+	const first = chains[0];
+	if (first && relationFkPairs(first.chain.relation).length !== 1) {
+		return undefined;
+	}
 
 	const parentRef = dialect.tableRef(parentTable);
 	const parentTableIndex = getTableIndex(manifestIndex, parentTable.accessor);
@@ -641,8 +655,38 @@ function buildHasManySubqueryFromRef(
 		manifest,
 		extra,
 	);
+	const orderItems = compileOrderByItems(
+		node.targetTable,
+		node.nestedSpec?.orderBy,
+		childAlias,
+		manifestIndex,
+		dialect,
+	);
+	// MySQL's JSON_ARRAYAGG cannot take ORDER BY, and it drops a derived
+	// table's ORDER BY unless that table has LIMIT. A max LIMIT keeps the
+	// subquery order. Other engines aggregate with an explicit ORDER BY.
+	const orderInAggregate = orderItems.length > 0 && !isMysqlDialect(dialect);
+	const orderSelects = orderInAggregate
+		? orderItems.map((item, index) => {
+				const alias = dialect.quoteIdentifier(`__neoorm_ord_${index}`);
+				return `${item.expression} AS ${alias}`;
+			})
+		: [];
+	const aggregateOrder = orderItems
+		.map((item, index) => {
+			const alias = dialect.quoteIdentifier(`__neoorm_ord_${index}`);
+			return `${alias} ${item.direction}`;
+		})
+		.join(", ");
+	const agg = orderInAggregate
+		? dialect.jsonAggOrderedExpr("agg_row", aggregateOrder)
+		: dialect.jsonAggExpr("agg_row");
+	const selectList =
+		orderSelects.length > 0
+			? `${rowExpr} AS agg_row, ${orderSelects.join(", ")}`
+			: `${rowExpr} AS agg_row`;
 
-	let sql = `(SELECT ${dialect.jsonAggExpr("agg_row")} FROM (SELECT ${rowExpr} AS agg_row FROM ${dialect.tableRef(node.targetTable)} ${dialect.quoteIdentifier(childAlias)} WHERE ${dialect.quoteIdentifier(childAlias)}.${fkCol} = ${parentCorrelationRef}`;
+	let sql = `(SELECT ${agg} FROM (SELECT ${selectList} FROM ${dialect.tableRef(node.targetTable)} ${dialect.quoteIdentifier(childAlias)} WHERE ${dialect.quoteIdentifier(childAlias)}.${fkCol} = ${parentCorrelationRef}`;
 
 	if (extra && manifest && node.nestedSpec?.where) {
 		sql = appendNestedWhereSql(
@@ -666,10 +710,18 @@ function buildHasManySubqueryFromRef(
 			dialect,
 		)}`;
 	}
+	let hasLimit = false;
 	if (node.nestedSpec?.take !== undefined) {
 		sql += ` LIMIT ${normalizeLimitOffset(node.nestedSpec.take, "take")}`;
+		hasLimit = true;
+	} else if (orderItems.length > 0 && isMysqlDialect(dialect)) {
+		sql += ` LIMIT ${MYSQL_FAMILY_MAX_LIMIT}`;
+		hasLimit = true;
 	}
 	if (node.nestedSpec?.skip !== undefined) {
+		if (!hasLimit && isMysqlFamilyDialect(dialect)) {
+			sql += ` LIMIT ${MYSQL_FAMILY_MAX_LIMIT}`;
+		}
 		sql += ` OFFSET ${normalizeLimitOffset(node.nestedSpec.skip, "skip")}`;
 	}
 	sql += ") agg)";
@@ -860,6 +912,13 @@ export function planRelationLoad(
 			chain.relation.cardinality === "many" &&
 			!tableOwnsFkColumn(parentTable, chain.relation, parentTableIndex)
 		) {
+			if (
+				parentTable.primaryKey.length !== 1 ||
+				relationFkPairs(chain.relation).length !== 1
+			) {
+				batchWith[relationName] = withInput;
+				continue;
+			}
 			pendingHasMany.push({ relationName, chain });
 			continue;
 		}

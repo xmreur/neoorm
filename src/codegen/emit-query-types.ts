@@ -23,8 +23,6 @@ import { tsPropertyKey } from "./ts-syntax.js";
 
 const STRING_FILTER_KINDS = new Set([
 	"id",
-	"text",
-	"citext",
 	"uuid",
 	"enum",
 	"date",
@@ -69,8 +67,22 @@ function filterForColumn(
 	if (kind === "json" || kind === "jsonb") {
 		return `JsonFilter<${nonNullTs}>`;
 	}
+	if (
+		kind === "textArray" ||
+		kind === "intArray" ||
+		kind === "uuidArray" ||
+		kind === "enumArray"
+	) {
+		const element = nonNullTs.endsWith("[]")
+			? nonNullTs.slice(0, -2)
+			: nonNullTs;
+		return `ArrayFilter<${element}>`;
+	}
 	if (kind === "geometry" || kind === "geography" || kind === "point") {
 		return "SpatialFilter";
+	}
+	if (kind === "text" || kind === "citext" || kind === "tsvector") {
+		return `TextSearchFilter<${nonNullTs}>`;
 	}
 	if (STRING_FILTER_KINDS.has(kind)) {
 		return `StringFilter<${nonNullTs}>`;
@@ -112,8 +124,9 @@ function emitWhereType(
 	for (const rel of effectiveRelations(manifest, table)) {
 		const targetWhere = `${modelTypeName(rel.targetAccessor)}Where`;
 		if (rel.cardinality === "many") {
+			const countFilter = `{ where?: ${targetWhere}; equals?: number; gt?: number; gte?: number; lt?: number; lte?: number }`;
 			lines.push(
-				`  ${tsPropertyKey(rel.name)}?: { some?: ${targetWhere}; every?: ${targetWhere}; none?: ${targetWhere} };`,
+				`  ${tsPropertyKey(rel.name)}?: { some?: ${targetWhere}; every?: ${targetWhere}; none?: ${targetWhere}; _count?: ${countFilter} };`,
 			);
 		} else {
 			lines.push(`  ${tsPropertyKey(rel.name)}?: ${targetWhere};`);
@@ -579,12 +592,15 @@ export function emitQueryTypesTs(manifest: Manifest): string {
 		"  startsWith?: T;",
 		"  endsWith?: T;",
 		"  search?: T;",
-		"  searchTs?: string | SearchTsQuery;",
 		"  mode?: QueryMode;",
 		"  in?: readonly T[];",
 		"  notIn?: readonly T[];",
 		"  isNull?: true;",
 		"  isNotNull?: true;",
+		"}",
+		"",
+		"export interface TextSearchFilter<T extends string = string> extends StringFilter<T> {",
+		"  searchTs?: string | SearchTsQuery;",
 		"}",
 		"",
 		"export interface ComparableFilter<T> {",
@@ -595,6 +611,15 @@ export function emitQueryTypesTs(manifest: Manifest): string {
 		"  lte?: T;",
 		"  in?: readonly T[];",
 		"  notIn?: readonly T[];",
+		"  isNull?: true;",
+		"  isNotNull?: true;",
+		"}",
+		"",
+		"export interface ArrayFilter<T> {",
+		"  equals?: readonly T[] | null;",
+		"  has?: T;",
+		"  hasEvery?: readonly T[];",
+		"  hasSome?: readonly T[];",
 		"  isNull?: true;",
 		"  isNotNull?: true;",
 		"}",

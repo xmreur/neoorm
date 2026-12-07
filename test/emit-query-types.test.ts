@@ -11,6 +11,7 @@ import { emitClientTs } from "../src/codegen/generate.js";
 import { schemaToManifest } from "../src/codegen/schema-to-manifest.js";
 import {
 	bool,
+	decimal,
 	defineSchema,
 	enumType,
 	fk,
@@ -120,7 +121,7 @@ describe("emitQueryTypesTs", () => {
 		expect(upsertBlock).toContain("where: UserWhereUnique;");
 		expect(upsertBlock).not.toContain("& UserWhere;");
 		expect(source).toContain(
-			"posts?: { some?: PostWhere; every?: PostWhere; none?: PostWhere };",
+			"posts?: { some?: PostWhere; every?: PostWhere; none?: PostWhere; _count?: { where?: PostWhere; equals?: number; gt?: number; gte?: number; lt?: number; lte?: number } };",
 		);
 		expect(source).toContain("profile?: ProfileWhere;");
 		expect(source).toContain("author?: UserWhere;");
@@ -129,7 +130,7 @@ describe("emitQueryTypesTs", () => {
 	it("emits string operators for text columns and comparable operators for timestamps", () => {
 		const source = emitQueryTypesTs(blogLikeManifest());
 
-		expect(source).toContain("email?: string | StringFilter<string>;");
+		expect(source).toContain("email?: string | TextSearchFilter<string>;");
 		expect(source).toContain("createdAt?: Date | ComparableFilter<Date>;");
 		expect(source).toContain(
 			"status?: PostStatus | StringFilter<PostStatus>;",
@@ -165,6 +166,20 @@ describe("emitQueryTypesTs", () => {
 		expect(source).toMatch(/ {2}statusChangedById\?: .+;/);
 		expect(source).toContain("statusChangedBy?: UserWhere;");
 		expect(source).not.toMatch(/statusChangedById\?: UserWhere/);
+	});
+
+	it("emits increment, decrement, and multiply on decimal updates", () => {
+		const schema = defineSchema({
+			items: table({
+				id: id(),
+				price: decimal({ precision: 10, scale: 2 }),
+			}),
+		});
+		const source = emitQueryTypesTs(schemaToManifest(schema));
+
+		expect(source).toContain(
+			"price?: string | null | { increment?: string; decrement?: string; multiply?: string; set?: string | null };",
+		);
 	});
 });
 

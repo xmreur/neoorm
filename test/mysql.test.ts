@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { diffManifest } from "../src/codegen/diff-manifest.js";
 import { schemaToManifest } from "../src/codegen/schema-to-manifest.js";
 import { mysqlDialect } from "../src/dialect/mysql.js";
 import type { Manifest } from "../src/dialect/types.js";
@@ -167,6 +168,46 @@ describeMysql("mysql runtime", () => {
 		}
 	});
 
+	it("returns an empty array when a has-many parent has no children", async () => {
+		const { pool, client } = await setup();
+		const orm = makeOrm(manifest, pool);
+		try {
+			const lonely = await orm.users.create({
+				data: { email: "lonely@x", name: "lonely" },
+			});
+			const parent = await orm.users.create({
+				data: {
+					email: "parent@x",
+					name: "parent",
+					posts: { create: [{ title: "hi" }] },
+				},
+			});
+
+			const lonelyMany = await orm.users.findMany({
+				where: { email: "lonely@x" },
+				with: { posts: true },
+			});
+			expect(lonelyMany).toHaveLength(1);
+			expect(lonelyMany[0]?.posts).toEqual([]);
+
+			const lonelyOne = await orm.users.findById(
+				{ id: lonely.id },
+				{ with: { posts: true } },
+			);
+			expect(lonelyOne?.posts).toEqual([]);
+
+			const withChild = await orm.users.findMany({
+				where: { id: parent.id },
+				with: { posts: true },
+			});
+			expect(withChild[0]?.posts).toEqual([
+				expect.objectContaining({ title: "hi", authorId: parent.id }),
+			]);
+		} finally {
+			await client.close();
+		}
+	});
+
 	it("supports nested writes, includes, and savepoints", async () => {
 		const { pool, client } = await setup();
 		const orm = makeOrm(manifest, pool);
@@ -304,6 +345,128 @@ describeMysql("mysql runtime", () => {
 				[name],
 			);
 			await rm(root, { recursive: true, force: true });
+			await client.close();
+		}
+	});
+
+	it("replaces a named check and adds one without dropping a missing constraint", async () => {
+		const { client } = await setup();
+		const loose = schemaToManifest(
+			defineSchema({
+				prices: table({
+					id: serial().primary(),
+					amount: int().notNull().min(0),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const strict = schemaToManifest(
+			defineSchema({
+				prices: table({
+					id: serial().primary(),
+					amount: int().notNull().min(1),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const plain = schemaToManifest(
+			defineSchema({
+				quotes: table({
+					id: serial().primary(),
+					amount: int().notNull(),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		const checked = schemaToManifest(
+			defineSchema({
+				quotes: table({
+					id: serial().primary(),
+					amount: int().notNull().min(0),
+				}),
+			}),
+			undefined,
+			{ provider: "mysql" },
+		);
+		try {
+			const prices = loose.tables.prices;
+			const quotes = plain.tables.quotes;
+			if (!prices || !quotes) throw new Error("expected check tables");
+			await client.query(
+				mysqlDialect.emitCreateTable(prices, { manifest: loose }),
+			);
+			const created = await client.query<Record<string, unknown>>(
+				"SHOW CREATE TABLE `prices`",
+			);
+			const ddl = String(created.rows[0]?.["Create Table"] ?? "");
+			expect(ddl).toContain("`prices_amount_check`");
+			expect(ddl).not.toContain("prices_chk_");
+
+			for (const statement of diffManifest(loose, strict, mysqlDialect)
+				.sql) {
+				await client.query(statement);
+			}
+			await expect(
+				client.query("INSERT INTO `prices` (`amount`) VALUES (0)"),
+			).rejects.toThrow();
+			await client.query("INSERT INTO `prices` (`amount`) VALUES (1)");
+
+			await client.query(
+				mysqlDialect.emitCreateTable(quotes, { manifest: plain }),
+			);
+			const addCheck = diffManifest(plain, checked, mysqlDialect);
+			expect(
+				addCheck.sql.some((statement) => statement.includes("DROP")),
+			).toBe(false);
+			for (const statement of addCheck.sql) {
+				await client.query(statement);
+			}
+			await expect(
+				client.query("INSERT INTO `quotes` (`amount`) VALUES (-1)"),
+			).rejects.toThrow();
+			await client.query("INSERT INTO `quotes` (`amount`) VALUES (0)");
+		} finally {
+			await client.query("DROP TABLE IF EXISTS `prices`");
+			await client.query("DROP TABLE IF EXISTS `quotes`");
+			await client.close();
+		}
+	});
+
+	it("orders a has-many include by the nested orderBy", async () => {
+		const { pool, client } = await setup();
+		const orm = makeOrm(manifest, pool);
+		try {
+			const user = await orm.users.create({
+				data: { email: "ord@x", name: "ord" },
+			});
+			for (const title of ["a", "c", "b"]) {
+				await orm.posts.create({
+					data: { title, author: { connect: { id: user.id } } },
+				});
+			}
+
+			const rows = await orm.users.findMany({
+				where: { email: "ord@x" },
+				with: { posts: { orderBy: { title: "desc" } } },
+			});
+			expect(rows[0]?.posts).toEqual([
+				expect.objectContaining({ title: "c" }),
+				expect.objectContaining({ title: "b" }),
+				expect.objectContaining({ title: "a" }),
+			]);
+
+			const taken = await orm.users.findMany({
+				where: { email: "ord@x" },
+				with: { posts: { orderBy: { title: "desc" }, take: 2 } },
+			});
+			expect(taken[0]?.posts).toEqual([
+				expect.objectContaining({ title: "c" }),
+				expect.objectContaining({ title: "b" }),
+			]);
+		} finally {
 			await client.close();
 		}
 	});

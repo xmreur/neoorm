@@ -1,3 +1,10 @@
+---
+title: CLI reference
+description: Every `neoorm` command and flag.
+group: tooling
+order: 30
+---
+
 # CLI reference
 
 Commands that read `neoorm.config.ts` load `.env` from the current working directory first. A different value already in the environment wins. `$NAME` and `${NAME}` in values are expanded, including when that variable is already set to the raw `.env` line.
@@ -31,7 +38,7 @@ neoorm generate [options]
 
 Options:
 - `-n, --name <name>` — migration name (e.g. `--name add_users`). Only needed when a migration is created: prompts on a TTY at that point, errors in CI. Folders are `<timestamp>_<slug>` with the slug capped at 50 chars. No-change runs (client regeneration only) and pending-apply-only `dev` runs never prompt and succeed without `--name`.
-- `--accept-data-loss` — include destructive DDL changes (column drops, type changes)
+- `--accept-data-loss` — include destructive DDL such as column and table drops. Appending a native enum value is written without this flag. Removing or reordering enum values, primary key changes, unsafe type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL` stay blocked and need a default or a manual migration.
 
 ## `neoorm migrate dev`
 

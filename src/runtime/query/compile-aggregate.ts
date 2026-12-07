@@ -9,7 +9,7 @@ import type {
 import { compileError } from "../compile-error.js";
 import {
 	buildSelectColumns,
-	normalizeLimitOffset,
+	limitOffsetSuffix,
 	type OrderByInput,
 	parseOrderDirection,
 } from "./compile-where.js";
@@ -758,7 +758,14 @@ export function buildGroupByQuery(
 	dialect: Dialect = postgresDialect,
 ): string {
 	const byCols = resolveGroupByColumns(table, byKeys, manifestIndex);
-	const selectBy = buildSelectColumns(table, byKeys, manifestIndex);
+	const selectBy = buildSelectColumns(
+		table,
+		byKeys,
+		manifestIndex,
+		undefined,
+		undefined,
+		dialect,
+	);
 	const aggParts = aggregateSelectParts(
 		table,
 		selectors,
@@ -776,12 +783,7 @@ export function buildGroupByQuery(
 	sql += ` GROUP BY ${groupList}`;
 	if (havingSql) sql += ` ${havingSql}`;
 	if (orderSql) sql += ` ${orderSql}`;
-	if (take !== undefined) {
-		sql += ` LIMIT ${normalizeLimitOffset(take, "take")}`;
-	}
-	if (skip !== undefined) {
-		sql += ` OFFSET ${normalizeLimitOffset(skip, "skip")}`;
-	}
+	sql += limitOffsetSuffix(dialect, take, skip);
 	return sql;
 }
 

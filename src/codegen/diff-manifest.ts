@@ -1,16 +1,20 @@
 import { parseFkTarget } from "../dialect/fk.js";
+import { generatedExpressionsEqual } from "../dialect/generated-column.js";
 import {
 	canAutoCastType,
 	DEFAULT_PG_SCHEMA,
 	postgresDialect,
 	resolveFkConstraintName,
 	resolveIndexSqlName,
+	resolvePgSchemaName,
 	resolveUniqueConstraintName,
 } from "../dialect/postgres.js";
+import { isMysqlFamilyDialect } from "../dialect/resolve.js";
 import { manifestIndexKeys } from "../dialect/shared.js";
 import type {
 	ColumnAlter,
 	DestructiveChange,
+	DestructiveChangeKind,
 	Dialect,
 	FkChange,
 	Manifest,
@@ -21,6 +25,8 @@ import type {
 	ManifestTable,
 	TableDiff,
 } from "../dialect/types.js";
+import { schemaError } from "../runtime/error-builders.js";
+import { SchemaErrorCode } from "../runtime/error-codes.js";
 
 function tablesBySqlName(manifest: Manifest): Map<string, ManifestTable> {
 	return new Map(
@@ -52,6 +58,49 @@ function isUnsafeTypeChange(
 
 function effectiveNullable(col: ManifestColumn): boolean {
 	return col.primary ? false : col.nullable;
+}
+
+/** NOT NULL with nothing to fill existing rows. Serial columns generate values. */
+function columnNeedsNotNullBackfill(col: ManifestColumn): boolean {
+	if (effectiveNullable(col)) return false;
+	if (col.generatedExpression) return false;
+	if (col.kind === "serial") return false;
+	if (col.defaultNow) return false;
+	if (col.defaultValue !== undefined && col.defaultValue !== null) {
+		return false;
+	}
+	return true;
+}
+
+export function isManualDestructiveChange(
+	kind: DestructiveChangeKind,
+): boolean {
+	switch (kind) {
+		case "alter_column_type_manual":
+		case "alter_enum_manual":
+		case "alter_primary_key":
+		case "add_column_not_null":
+		case "set_not_null":
+			return true;
+		case "drop_table":
+		case "drop_column":
+		case "alter_column_type":
+		case "drop_index":
+		case "drop_fk":
+			return false;
+		default: {
+			const _exhaustive: never = kind;
+			return _exhaustive;
+		}
+	}
+}
+
+function primaryKeysEqual(
+	prev: readonly string[],
+	next: readonly string[],
+): boolean {
+	if (prev.length !== next.length) return false;
+	return prev.every((name, index) => name === next[index]);
 }
 
 function onDeleteEqual(a: string | undefined, b: string | undefined): boolean {
@@ -110,6 +159,10 @@ export function columnsEqual(
 		defaultsEqual(a, b) &&
 		typeOptionsEqual(a.typeOptions, b.typeOptions) &&
 		a.checkExpression === b.checkExpression &&
+		generatedExpressionsEqual(
+			a.generatedExpression,
+			b.generatedExpression,
+		) &&
 		columnSqlType(a, manifest, dialect) ===
 			columnSqlType(b, manifest, dialect) &&
 		(a.kind !== "fk" ||
@@ -236,7 +289,11 @@ function indexSignature(index: ManifestIndex): string {
 function diffIndexes(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
-): { addIndexes: ManifestIndex[]; dropIndexes: string[] } {
+): {
+	addIndexes: ManifestIndex[];
+	dropIndexes: string[];
+	renameIndexes: Array<{ from: string; to: string; index: ManifestIndex }>;
+} {
 	const prevBySqlName = new Map(
 		prevTable.indexes.map((idx) => [indexSqlName(prevTable, idx), idx]),
 	);
@@ -253,6 +310,11 @@ function diffIndexes(
 
 	const addIndexes: ManifestIndex[] = [];
 	const dropIndexes: string[] = [];
+	const renameIndexes: Array<{
+		from: string;
+		to: string;
+		index: ManifestIndex;
+	}> = [];
 	const matchedPrevSqlNames = new Set<string>();
 
 	for (const [sqlName, nextIdx] of nextBySqlName) {
@@ -267,10 +329,19 @@ function diffIndexes(
 		}
 
 		const prevBySig = prevBySignature.get(indexSignature(nextIdx));
-		if (prevBySig) {
-			matchedPrevSqlNames.add(indexSqlName(prevTable, prevBySig));
-			if (!indexesEqual(prevBySig, nextIdx)) {
-				dropIndexes.push(indexSqlName(prevTable, prevBySig));
+		const prevSql = prevBySig
+			? indexSqlName(prevTable, prevBySig)
+			: undefined;
+		if (prevBySig && prevSql && !matchedPrevSqlNames.has(prevSql)) {
+			matchedPrevSqlNames.add(prevSql);
+			if (indexesEqual(prevBySig, nextIdx) && prevSql !== sqlName) {
+				renameIndexes.push({
+					from: prevSql,
+					to: sqlName,
+					index: nextIdx,
+				});
+			} else if (!indexesEqual(prevBySig, nextIdx)) {
+				dropIndexes.push(prevSql);
 				addIndexes.push(nextIdx);
 			}
 			continue;
@@ -286,12 +357,32 @@ function diffIndexes(
 		dropIndexes.push(sqlName);
 	}
 
-	return { addIndexes, dropIndexes };
+	return { addIndexes, dropIndexes, renameIndexes };
+}
+
+function rewriteFkTarget(
+	target: string,
+	renamedSql: ReadonlyMap<string, string>,
+): string {
+	const { tableSql, columnSql } = parseFkTarget(target);
+	const nextTable = renamedSql.get(tableSql);
+	if (!nextTable) return target;
+	return `${nextTable}.${columnSql}`;
+}
+
+function fkTargetsEqual(
+	prev: string | undefined,
+	next: string | undefined,
+	renamedSql: ReadonlyMap<string, string>,
+): boolean {
+	if (prev === undefined || next === undefined) return prev === next;
+	return rewriteFkTarget(prev, renamedSql) === next;
 }
 
 function diffForeignKeys(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
+	renamedSql: ReadonlyMap<string, string>,
 ): FkChange[] {
 	const prevFks = new Map(fkColumns(prevTable).map((c) => [c.sqlName, c]));
 	const nextFks = new Map(fkColumns(nextTable).map((c) => [c.sqlName, c]));
@@ -318,7 +409,7 @@ function diffForeignKeys(
 		}
 
 		if (
-			prevCol.fkTarget !== nextCol.fkTarget ||
+			!fkTargetsEqual(prevCol.fkTarget, nextCol.fkTarget, renamedSql) ||
 			!onDeleteEqual(prevCol.onDelete, nextCol.onDelete) ||
 			!onUpdateEqual(prevCol.onUpdate, nextCol.onUpdate) ||
 			!deferrableEqual(prevCol.deferrable, nextCol.deferrable)
@@ -359,7 +450,7 @@ function diffForeignKeys(
 		}
 	}
 
-	changes.push(...diffCompositeForeignKeys(prevTable, nextTable));
+	changes.push(...diffCompositeForeignKeys(prevTable, nextTable, renamedSql));
 	return changes;
 }
 
@@ -378,11 +469,12 @@ function tableFkAdd(fk: ManifestForeignKey): NonNullable<FkChange["add"]> {
 function compositeFksEqual(
 	a: ManifestForeignKey,
 	b: ManifestForeignKey,
+	renamedSql: ReadonlyMap<string, string>,
 ): boolean {
 	return (
 		a.columns.length === b.columns.length &&
 		a.columns.every((col, i) => col === b.columns[i]) &&
-		a.targetTable === b.targetTable &&
+		(renamedSql.get(a.targetTable) ?? a.targetTable) === b.targetTable &&
 		a.targetColumns.length === b.targetColumns.length &&
 		a.targetColumns.every((col, i) => col === b.targetColumns[i]) &&
 		onDeleteEqual(a.onDelete, b.onDelete) &&
@@ -394,6 +486,7 @@ function compositeFksEqual(
 function diffCompositeForeignKeys(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
+	renamedSql: ReadonlyMap<string, string>,
 ): FkChange[] {
 	const prevByName = new Map(
 		(prevTable.foreignKeys ?? []).map((fk) => [fk.name, fk]),
@@ -414,7 +507,7 @@ function diffCompositeForeignKeys(
 			});
 			continue;
 		}
-		if (!compositeFksEqual(prevFk, nextFk)) {
+		if (!compositeFksEqual(prevFk, nextFk, renamedSql)) {
 			changes.push({
 				column: firstCol,
 				columns: nextFk.columns,
@@ -483,12 +576,21 @@ function buildColumnAlter(
 		hasAlter = true;
 	}
 
-	if (prevCol.primary !== nextCol.primary) {
+	if (prevCol.checkExpression !== nextCol.checkExpression) {
+		if (prevCol.checkExpression) {
+			alter.dropCheck = true;
+		}
+		alter.setCheckExpression = nextCol.checkExpression ?? null;
 		hasAlter = true;
 	}
 
-	if (prevCol.checkExpression !== nextCol.checkExpression) {
-		alter.setCheckExpression = nextCol.checkExpression ?? null;
+	if (
+		!generatedExpressionsEqual(
+			prevCol.generatedExpression,
+			nextCol.generatedExpression,
+		)
+	) {
+		alter.setGeneratedExpression = nextCol.generatedExpression ?? null;
 		hasAlter = true;
 	}
 
@@ -573,6 +675,7 @@ function diffTable(
 	prevManifest?: Manifest,
 	nextManifest?: Manifest,
 	dialect: Dialect = postgresDialect,
+	renamedSql: ReadonlyMap<string, string> = new Map(),
 ): TableDiff | null {
 	if (!prevTable && nextTable) {
 		return {
@@ -600,8 +703,21 @@ function diffTable(
 		dialect,
 	);
 	const { addColumns, dropColumns, renameColumns, alterColumns } = columnDiff;
-	const { addIndexes, dropIndexes } = diffIndexes(prevTable, nextTable);
-	const fkChanges = diffForeignKeys(prevTable, nextTable);
+	const { addIndexes, dropIndexes, renameIndexes } = diffIndexes(
+		prevTable,
+		nextTable,
+	);
+	const fkChanges = diffForeignKeys(prevTable, nextTable, renamedSql);
+	const primaryKeyChanged = !primaryKeysEqual(
+		prevTable.primaryKey,
+		nextTable.primaryKey,
+	);
+	const prevSchema = resolvePgSchemaName(prevTable.schemaName);
+	const nextSchema = resolvePgSchemaName(nextTable.schemaName);
+	const moveFromSchema =
+		dialect.name === "postgresql" && prevSchema !== nextSchema
+			? prevSchema
+			: undefined;
 
 	const hasChanges =
 		addColumns.length > 0 ||
@@ -610,7 +726,10 @@ function diffTable(
 		alterColumns.length > 0 ||
 		addIndexes.length > 0 ||
 		dropIndexes.length > 0 ||
-		fkChanges.length > 0;
+		renameIndexes.length > 0 ||
+		fkChanges.length > 0 ||
+		primaryKeyChanged ||
+		moveFromSchema !== undefined;
 
 	if (!hasChanges) {
 		return null;
@@ -625,8 +744,15 @@ function diffTable(
 		...(alterColumns.length > 0 ? { alterColumns } : {}),
 		...(addIndexes.length > 0 ? { addIndexes } : {}),
 		...(dropIndexes.length > 0 ? { dropIndexes } : {}),
+		...(renameIndexes.length > 0 ? { renameIndexes } : {}),
+		...(moveFromSchema ? { moveFromSchema } : {}),
 		...(fkChanges.length > 0 ? { fkChanges } : {}),
 	};
+}
+
+function enforcesNotNull(sql: string): boolean {
+	if (sql.includes("DROP NOT NULL")) return false;
+	return sql.includes("SET NOT NULL") || /\bNOT NULL\b/.test(sql);
 }
 
 function classifyDestructive(
@@ -657,6 +783,20 @@ function classifyDestructive(
 		});
 	}
 
+	if (
+		prevTable &&
+		!primaryKeysEqual(prevTable.primaryKey, diff.table.primaryKey)
+	) {
+		const from = prevTable.primaryKey.join(", ");
+		const to = diff.table.primaryKey.join(", ");
+		changes.push({
+			kind: "alter_primary_key",
+			table: tableName,
+			detail: `Change primary key on "${tableName}" from (${from}) to (${to})`,
+			sql: `-- primary key change on ${tableName} (${from} -> ${to}) requires manual migration`,
+		});
+	}
+
 	for (const alter of diff.alterColumns ?? []) {
 		if (alter.setType && isUnsafeTypeChange(alter, manifest, dialect)) {
 			for (const sql of dialect.emitAlterColumn(
@@ -674,27 +814,49 @@ function classifyDestructive(
 				}
 			}
 		}
+	}
 
-		if (prevTable) {
-			const prevCol = prevTable.columns.find(
-				(c) =>
-					c.sqlName === alter.sqlName ||
-					c.tsName ===
-						diff.table.columns.find(
-							(n) => n.sqlName === alter.sqlName,
-						)?.tsName,
-			);
-			const nextCol = diff.table.columns.find(
-				(c) => c.sqlName === alter.sqlName,
-			);
-			if (prevCol && nextCol && prevCol.primary !== nextCol.primary) {
-				changes.push({
-					kind: "alter_primary_key",
-					table: tableName,
-					detail: `Change primary key on "${tableName}"."${alter.sqlName}"`,
-					sql: `-- primary key change on ${tableName}.${alter.sqlName} requires manual migration`,
-				});
-			}
+	for (const col of diff.addColumns ?? []) {
+		if (!columnNeedsNotNullBackfill(col)) continue;
+		const detail = `Add NOT NULL column "${tableName}"."${col.sqlName}" without a default`;
+		for (const sql of dialect.emitAlterTable(diff.table, {
+			table: diff.table,
+			...(manifest ? { manifest } : {}),
+			addColumns: [col],
+		})) {
+			changes.push({
+				kind: "add_column_not_null",
+				table: tableName,
+				detail,
+				sql,
+			});
+		}
+	}
+
+	const notNullAlters = (diff.alterColumns ?? []).filter(
+		(alter) => alter.setNullable === false,
+	);
+	if (notNullAlters.length > 0) {
+		const column = notNullAlters.map((alter) => alter.sqlName).join(", ");
+		const detail = `Set "${tableName}"."${column}" NOT NULL without an UPDATE of existing nulls`;
+		const statements =
+			dialect.name === "sqlite"
+				? dialect.emitAlterTable(diff.table, diff)
+				: notNullAlters.flatMap((alter) =>
+						dialect.emitAlterTable(diff.table, {
+							table: diff.table,
+							...(manifest ? { manifest } : {}),
+							alterColumns: [alter],
+						}),
+					);
+		for (const sql of statements) {
+			if (dialect.name !== "sqlite" && !enforcesNotNull(sql)) continue;
+			changes.push({
+				kind: "set_not_null",
+				table: tableName,
+				detail,
+				sql,
+			});
 		}
 	}
 
@@ -703,7 +865,11 @@ function classifyDestructive(
 			kind: "drop_index",
 			table: tableName,
 			detail: `Drop index "${indexName}" on "${tableName}"`,
-			sql: dialect.emitDropIndex(indexName),
+			sql: dialect.emitDropIndex(
+				indexName,
+				undefined,
+				diff.table.schemaName,
+			),
 		});
 	}
 
@@ -721,6 +887,64 @@ function classifyDestructive(
 	return changes;
 }
 
+function alterWithoutSetNotNull(
+	alter: ColumnAlter,
+	dialect: Dialect,
+): ColumnAlter | null {
+	if (alter.setNullable !== false) return alter;
+	const next: ColumnAlter = { sqlName: alter.sqlName };
+	if (alter.setType) next.setType = alter.setType;
+	if (alter.fromSqlType !== undefined) next.fromSqlType = alter.fromSqlType;
+	if (alter.setDefault !== undefined) next.setDefault = alter.setDefault;
+	if (alter.setUnique !== undefined) next.setUnique = alter.setUnique;
+	if (alter.dropUniqueConstraint !== undefined) {
+		next.dropUniqueConstraint = alter.dropUniqueConstraint;
+	}
+	if (alter.setCheckExpression !== undefined) {
+		next.setCheckExpression = alter.setCheckExpression;
+	}
+	if (alter.dropCheck !== undefined) next.dropCheck = alter.dropCheck;
+	const hasWork =
+		next.setType !== undefined ||
+		next.setDefault !== undefined ||
+		next.setUnique !== undefined ||
+		next.dropUniqueConstraint !== undefined ||
+		next.setCheckExpression !== undefined ||
+		next.dropCheck !== undefined;
+	if (!hasWork) return null;
+	// MySQL MODIFY restates every attribute from the next column, which is
+	// already NOT NULL. Force NULL so the safe statement does not set it.
+	if (isMysqlFamilyDialect(dialect) && next.setType) {
+		next.setNullable = true;
+	}
+	return next;
+}
+
+function safeAlterColumns(
+	diff: TableDiff,
+	dialect: Dialect,
+): ColumnAlter[] | undefined {
+	const alters = diff.alterColumns?.filter(
+		(alter) =>
+			!alter.setType ||
+			!isUnsafeTypeChange(alter, diff.manifest, dialect),
+	);
+	if (!alters || alters.length === 0) return undefined;
+	// SQLite rebuilds the whole table from the next definition, so a SET NOT
+	// NULL cannot be peeled off of the other alters.
+	if (
+		dialect.name === "sqlite" &&
+		alters.some((alter) => alter.setNullable === false)
+	) {
+		return undefined;
+	}
+	const kept = alters.flatMap((alter) => {
+		const next = alterWithoutSetNotNull(alter, dialect);
+		return next ? [next] : [];
+	});
+	return kept.length > 0 ? kept : undefined;
+}
+
 function stripDestructiveFromDiff(
 	diff: TableDiff,
 	dialect: Dialect = postgresDialect,
@@ -730,18 +954,18 @@ function stripDestructiveFromDiff(
 	}
 
 	const fkChanges = diff.fkChanges?.filter((change) => !change.drop);
-	const alterColumns = diff.alterColumns?.filter(
-		(alter) =>
-			!alter.setType ||
-			!isUnsafeTypeChange(alter, diff.manifest, dialect),
+	const alterColumns = safeAlterColumns(diff, dialect);
+	const addColumns = diff.addColumns?.filter(
+		(col) => !columnNeedsNotNullBackfill(col),
 	);
 
 	const stripped: TableDiff = {
 		table: diff.table,
-		...(diff.create ? { create: diff.create } : {}),
-		...(diff.addColumns && diff.addColumns.length > 0
-			? { addColumns: diff.addColumns }
+		...(diff.renameFromSqlName
+			? { renameFromSqlName: diff.renameFromSqlName }
 			: {}),
+		...(diff.create ? { create: diff.create } : {}),
+		...(addColumns && addColumns.length > 0 ? { addColumns } : {}),
 		...(diff.renameColumns && diff.renameColumns.length > 0
 			? { renameColumns: diff.renameColumns }
 			: {}),
@@ -749,15 +973,22 @@ function stripDestructiveFromDiff(
 		...(diff.addIndexes && diff.addIndexes.length > 0
 			? { addIndexes: diff.addIndexes }
 			: {}),
+		...(diff.renameIndexes && diff.renameIndexes.length > 0
+			? { renameIndexes: diff.renameIndexes }
+			: {}),
+		...(diff.moveFromSchema ? { moveFromSchema: diff.moveFromSchema } : {}),
 		...(fkChanges && fkChanges.length > 0 ? { fkChanges } : {}),
 	};
 
 	const hasChanges =
 		stripped.create ||
+		stripped.renameFromSqlName !== undefined ||
 		(stripped.addColumns?.length ?? 0) > 0 ||
 		(stripped.renameColumns?.length ?? 0) > 0 ||
 		(stripped.alterColumns?.length ?? 0) > 0 ||
 		(stripped.addIndexes?.length ?? 0) > 0 ||
+		(stripped.renameIndexes?.length ?? 0) > 0 ||
+		stripped.moveFromSchema !== undefined ||
 		(stripped.fkChanges?.length ?? 0) > 0;
 
 	return hasChanges ? stripped : null;
@@ -769,6 +1000,13 @@ export function buildMigrationSql(
 	manifest?: Manifest,
 	newEnumTypes?: Record<string, { values: readonly string[] }>,
 	dialect: Dialect = postgresDialect,
+	enumDdl?: {
+		addValues?: readonly EnumValueChange[];
+		dropTypes?: readonly string[];
+		schema?: string;
+		dropSchema?: string;
+		moveTypes?: readonly { name: string; from: string; to: string }[];
+	},
 ): string[] {
 	const sql: string[] = [];
 	const schemaNames = new Set(
@@ -792,7 +1030,23 @@ export function buildMigrationSql(
 	}
 
 	if (newEnumTypes && Object.keys(newEnumTypes).length > 0) {
-		sql.push(...dialect.emitCreateEnumTypes(newEnumTypes));
+		sql.push(...dialect.emitCreateEnumTypes(newEnumTypes, enumDdl?.schema));
+	}
+
+	for (const move of enumDdl?.moveTypes ?? []) {
+		if (dialect.name !== "postgresql") continue;
+		sql.push(
+			`ALTER TYPE ${dialect.quoteIdentifier(move.from)}.${dialect.quoteIdentifier(move.name)} SET SCHEMA ${dialect.quoteIdentifier(move.to)};`,
+		);
+	}
+
+	for (const added of enumDdl?.addValues ?? []) {
+		const statement = dialect.emitAddEnumValue(
+			added.name,
+			added.value,
+			enumDdl?.schema,
+		);
+		if (statement) sql.push(statement);
 	}
 
 	const alterDiffs = tableDiffs.filter((d) => !d.create && !d.drop);
@@ -818,18 +1072,48 @@ export function buildMigrationSql(
 		),
 	);
 
+	for (const name of enumDdl?.dropTypes ?? []) {
+		const statement = dialect.emitDropEnumType(
+			name,
+			enumDdl?.dropSchema ?? enumDdl?.schema,
+		);
+		if (statement) sql.push(statement);
+	}
+
 	return sql;
 }
 
-function diffEnumTypes(
-	prev: Manifest | null,
-	next: Manifest,
-): {
+type EnumValueChange = {
+	name: string;
+	value: string;
+};
+
+type EnumTypeDiff = {
 	newEnumTypes: Record<string, { values: readonly string[] }>;
+	addValues: EnumValueChange[];
+	dropTypes: string[];
+	/** Native enum types whose value list was reordered or shortened. */
+	manualNames: ReadonlySet<string>;
 	destructive: DestructiveChange[];
-} {
+};
+
+function isEnumValueAppend(
+	prev: readonly string[],
+	next: readonly string[],
+): boolean {
+	if (next.length <= prev.length) return false;
+	for (let index = 0; index < prev.length; index++) {
+		if (prev[index] !== next[index]) return false;
+	}
+	return true;
+}
+
+function diffEnumTypes(prev: Manifest | null, next: Manifest): EnumTypeDiff {
 	const destructive: DestructiveChange[] = [];
 	const newEnumTypes: Record<string, { values: readonly string[] }> = {};
+	const addValues: EnumValueChange[] = [];
+	const dropTypes: string[] = [];
+	const manualNames = new Set<string>();
 	const prevEnums = prev?.enumTypes ?? {};
 	const nextEnums = next.enumTypes ?? {};
 
@@ -840,19 +1124,259 @@ function diffEnumTypes(
 			continue;
 		}
 		if (
-			JSON.stringify(prevDefinition.values) !==
+			JSON.stringify(prevDefinition.values) ===
 			JSON.stringify(definition.values)
 		) {
-			destructive.push({
-				kind: "alter_enum_manual",
-				table: name,
-				detail: `Enum type "${name}" values changed — manual migration required`,
-				sql: `-- ALTER TYPE ${name} ... (manual)`,
-			});
+			continue;
 		}
+		if (isEnumValueAppend(prevDefinition.values, definition.values)) {
+			for (const value of definition.values.slice(
+				prevDefinition.values.length,
+			)) {
+				addValues.push({ name, value });
+			}
+			continue;
+		}
+		manualNames.add(name);
+		destructive.push({
+			kind: "alter_enum_manual",
+			table: name,
+			detail: `Enum type "${name}" values changed — manual migration required`,
+			sql: `-- ALTER TYPE ${name} ... (manual)`,
+		});
 	}
 
-	return { newEnumTypes, destructive };
+	for (const name of Object.keys(prevEnums)) {
+		if (!nextEnums[name]) dropTypes.push(name);
+	}
+
+	return { newEnumTypes, addValues, dropTypes, manualNames, destructive };
+}
+
+function nativeEnumName(column: ManifestColumn): string | undefined {
+	const name = column.typeOptions?.nativeTypeName;
+	return typeof name === "string" ? name : undefined;
+}
+
+function columnAlterHasWork(alter: ColumnAlter): boolean {
+	return (
+		alter.setType !== undefined ||
+		alter.setNullable !== undefined ||
+		alter.setDefault !== undefined ||
+		alter.setUnique !== undefined ||
+		alter.dropUniqueConstraint !== undefined ||
+		alter.setCheckExpression !== undefined ||
+		alter.dropCheck !== undefined
+	);
+}
+
+function tableDiffHasSql(diff: TableDiff): boolean {
+	return (
+		diff.create === true ||
+		diff.drop === true ||
+		diff.renameFromSqlName !== undefined ||
+		(diff.addColumns?.length ?? 0) > 0 ||
+		(diff.dropColumns?.length ?? 0) > 0 ||
+		(diff.renameColumns?.length ?? 0) > 0 ||
+		(diff.alterColumns?.length ?? 0) > 0 ||
+		(diff.addIndexes?.length ?? 0) > 0 ||
+		(diff.dropIndexes?.length ?? 0) > 0 ||
+		(diff.renameIndexes?.length ?? 0) > 0 ||
+		diff.moveFromSchema !== undefined ||
+		(diff.fkChanges?.length ?? 0) > 0
+	);
+}
+
+/** MySQL ENUM reorder/delete is a MODIFY. Leave it out of the migration SQL. */
+function stripManualEnumAlters(
+	diffs: readonly TableDiff[],
+	manualNames: ReadonlySet<string>,
+): TableDiff[] {
+	if (manualNames.size === 0) return [...diffs];
+	const kept: TableDiff[] = [];
+	for (const diff of diffs) {
+		if (!diff.alterColumns) {
+			kept.push(diff);
+			continue;
+		}
+		const alterColumns = diff.alterColumns.flatMap((alter) => {
+			const column = diff.table.columns.find(
+				(candidate) => candidate.sqlName === alter.sqlName,
+			);
+			const enumName = column ? nativeEnumName(column) : undefined;
+			if (
+				enumName === undefined ||
+				!manualNames.has(enumName) ||
+				alter.setType === undefined
+			) {
+				return [alter];
+			}
+			const rest: ColumnAlter = { sqlName: alter.sqlName };
+			if (alter.setNullable !== undefined)
+				rest.setNullable = alter.setNullable;
+			if (alter.setDefault !== undefined)
+				rest.setDefault = alter.setDefault;
+			if (alter.setUnique !== undefined) rest.setUnique = alter.setUnique;
+			if (alter.dropUniqueConstraint !== undefined) {
+				rest.dropUniqueConstraint = alter.dropUniqueConstraint;
+			}
+			if (alter.setCheckExpression !== undefined) {
+				rest.setCheckExpression = alter.setCheckExpression;
+			}
+			if (alter.dropCheck !== undefined) rest.dropCheck = alter.dropCheck;
+			return columnAlterHasWork(rest) ? [rest] : [];
+		});
+		const next: TableDiff = {
+			table: diff.table,
+			...(diff.manifest ? { manifest: diff.manifest } : {}),
+			...(diff.create ? { create: diff.create } : {}),
+			...(diff.drop ? { drop: diff.drop } : {}),
+			...(diff.renameFromSqlName
+				? { renameFromSqlName: diff.renameFromSqlName }
+				: {}),
+			...(diff.addColumns ? { addColumns: diff.addColumns } : {}),
+			...(diff.dropColumns ? { dropColumns: diff.dropColumns } : {}),
+			...(diff.renameColumns
+				? { renameColumns: diff.renameColumns }
+				: {}),
+			...(alterColumns.length > 0 ? { alterColumns } : {}),
+			...(diff.addIndexes ? { addIndexes: diff.addIndexes } : {}),
+			...(diff.dropIndexes ? { dropIndexes: diff.dropIndexes } : {}),
+			...(diff.renameIndexes
+				? { renameIndexes: diff.renameIndexes }
+				: {}),
+			...(diff.moveFromSchema
+				? { moveFromSchema: diff.moveFromSchema }
+				: {}),
+			...(diff.fkChanges ? { fkChanges: diff.fkChanges } : {}),
+		};
+		if (tableDiffHasSql(next)) kept.push(next);
+	}
+	return kept;
+}
+
+function singlePgSchema(manifest: Manifest): string | undefined {
+	const names = new Set<string>();
+	for (const table of Object.values(manifest.tables)) {
+		names.add(resolvePgSchemaName(table.schemaName));
+	}
+	if (names.size !== 1) return undefined;
+	return [...names][0];
+}
+
+function tableSqlKey(table: ManifestTable): string {
+	return `${table.schemaName ?? ""}\0${table.sqlName}`;
+}
+
+/** Old SQL name → new SQL name for accessor renames that are unambiguous. */
+function tableRenameSqlMap(
+	prev: Manifest,
+	next: Manifest,
+): {
+	byAccessor: Map<string, ManifestTable>;
+	renamedSql: Map<string, string>;
+} {
+	const prevByKey = new Map<string, string>();
+	const nextByKey = new Map<string, string>();
+	for (const [accessor, table] of Object.entries(prev.tables)) {
+		prevByKey.set(tableSqlKey(table), accessor);
+	}
+	for (const [accessor, table] of Object.entries(next.tables)) {
+		nextByKey.set(tableSqlKey(table), accessor);
+	}
+
+	const byAccessor = new Map<string, ManifestTable>();
+	for (const [accessor, nextTable] of Object.entries(next.tables)) {
+		const prevTable = prev.tables[accessor];
+		if (!prevTable) continue;
+		if (prevTable.sqlName === nextTable.sqlName) continue;
+		const prevOwnerOfNext = prevByKey.get(tableSqlKey(nextTable));
+		if (prevOwnerOfNext !== undefined && prevOwnerOfNext !== accessor) {
+			continue;
+		}
+		const nextOwnerOfPrev = nextByKey.get(tableSqlKey(prevTable));
+		if (nextOwnerOfPrev !== undefined && nextOwnerOfPrev !== accessor) {
+			continue;
+		}
+		byAccessor.set(accessor, prevTable);
+	}
+
+	const oldNameCount = new Map<string, number>();
+	for (const prevTable of byAccessor.values()) {
+		oldNameCount.set(
+			prevTable.sqlName,
+			(oldNameCount.get(prevTable.sqlName) ?? 0) + 1,
+		);
+	}
+	const renamedSql = new Map<string, string>();
+	for (const [accessor, prevTable] of byAccessor) {
+		if ((oldNameCount.get(prevTable.sqlName) ?? 0) !== 1) continue;
+		const nextTable = next.tables[accessor];
+		if (!nextTable) continue;
+		renamedSql.set(prevTable.sqlName, nextTable.sqlName);
+	}
+	return { byAccessor, renamedSql };
+}
+
+function diffManifestTables(
+	prev: Manifest,
+	next: Manifest,
+	dialect: Dialect,
+): TableDiff[] {
+	const { byAccessor, renamedSql } = tableRenameSqlMap(prev, next);
+	const consumedPrev = new Set<string>();
+	const consumedNext = new Set<string>();
+	const diffs: TableDiff[] = [];
+
+	for (const [accessor, prevTable] of byAccessor) {
+		const nextTable = next.tables[accessor];
+		if (!nextTable) continue;
+		consumedPrev.add(tableSqlKey(prevTable));
+		consumedNext.add(tableSqlKey(nextTable));
+		const diff = diffTable(
+			prevTable,
+			nextTable,
+			prev,
+			next,
+			dialect,
+			renamedSql,
+		);
+		diffs.push({
+			...(diff ?? {
+				table: nextTable,
+				manifest: next,
+			}),
+			renameFromSqlName: prevTable.sqlName,
+		});
+	}
+
+	const prevBySql = tablesBySqlName(prev);
+	const nextBySql = tablesBySqlName(next);
+	const allSqlNames = new Set([...prevBySql.keys(), ...nextBySql.keys()]);
+	for (const sqlName of allSqlNames) {
+		const prevTable = prevBySql.get(sqlName);
+		const nextTable = nextBySql.get(sqlName);
+		const prevForDiff =
+			prevTable && consumedPrev.has(tableSqlKey(prevTable))
+				? undefined
+				: prevTable;
+		const nextForDiff =
+			nextTable && consumedNext.has(tableSqlKey(nextTable))
+				? undefined
+				: nextTable;
+		if (!prevForDiff && !nextForDiff) continue;
+		const diff = diffTable(
+			prevForDiff,
+			nextForDiff,
+			prev,
+			next,
+			dialect,
+			renamedSql,
+		);
+		if (diff) diffs.push(diff);
+	}
+
+	return diffs;
 }
 
 export function diffManifest(
@@ -880,7 +1404,12 @@ export function diffManifest(
 		sql.push(...dialect.emitCreateExtensions(extensions));
 
 		if (next.enumTypes) {
-			sql.push(...dialect.emitCreateEnumTypes(next.enumTypes));
+			sql.push(
+				...dialect.emitCreateEnumTypes(
+					next.enumTypes,
+					singlePgSchema(next),
+				),
+			);
 		}
 
 		sql.push(
@@ -890,39 +1419,63 @@ export function diffManifest(
 		return { isInitial: true, sql, destructive: [] };
 	}
 
-	const prevBySql = tablesBySqlName(prev);
-	const nextBySql = tablesBySqlName(next);
-	const allSqlNames = new Set([...prevBySql.keys(), ...nextBySql.keys()]);
-
-	const tableDiffs: TableDiff[] = [];
+	const tableDiffs = diffManifestTables(prev, next, dialect);
 	const destructive: DestructiveChange[] = [];
 
 	const prevExtensions = new Set(prev.extensions ?? []);
 	const newExtensions = (next.extensions ?? []).filter(
 		(ext) => !prevExtensions.has(ext),
 	);
-	const { newEnumTypes, destructive: enumDestructive } = diffEnumTypes(
-		prev,
-		next,
-	);
+	const enumDiff = diffEnumTypes(prev, next);
+	const { newEnumTypes, destructive: enumDestructive } = enumDiff;
+	const sqlDiffs = stripManualEnumAlters(tableDiffs, enumDiff.manualNames);
 
-	for (const sqlName of allSqlNames) {
-		const prevTable = prevBySql.get(sqlName);
-		const nextTable = nextBySql.get(sqlName);
-		const diff = diffTable(prevTable, nextTable, prev, next, dialect);
-		if (!diff) continue;
-		tableDiffs.push(diff);
+	for (const diff of tableDiffs) {
+		const prevTable = diff.renameFromSqlName
+			? Object.values(prev.tables).find(
+					(table) =>
+						table.accessor === diff.table.accessor &&
+						table.sqlName === diff.renameFromSqlName,
+				)
+			: Object.values(prev.tables).find(
+					(table) => table.sqlName === diff.table.sqlName,
+				);
 		destructive.push(...classifyDestructive(diff, prevTable, dialect));
 	}
 
 	destructive.push(...enumDestructive);
 
+	const prevPgSchema =
+		dialect.name === "postgresql" ? singlePgSchema(prev) : undefined;
+	const nextPgSchema =
+		dialect.name === "postgresql" ? singlePgSchema(next) : undefined;
+	const moveTypes: { name: string; from: string; to: string }[] = [];
+	let dropSchema = nextPgSchema;
+	if (
+		prevPgSchema !== undefined &&
+		nextPgSchema !== undefined &&
+		prevPgSchema !== nextPgSchema
+	) {
+		dropSchema = prevPgSchema;
+		for (const name of Object.keys(next.enumTypes ?? {})) {
+			if (prev.enumTypes?.[name] === undefined) continue;
+			moveTypes.push({ name, from: prevPgSchema, to: nextPgSchema });
+		}
+	}
+
 	const sql = buildMigrationSql(
-		tableDiffs,
+		sqlDiffs,
 		newExtensions,
 		next,
 		newEnumTypes,
 		dialect,
+		{
+			addValues: enumDiff.addValues,
+			dropTypes: enumDiff.dropTypes,
+			...(nextPgSchema !== undefined ? { schema: nextPgSchema } : {}),
+			...(dropSchema !== undefined ? { dropSchema } : {}),
+			...(moveTypes.length > 0 ? { moveTypes } : {}),
+		},
 	);
 
 	return { isInitial: false, sql, destructive };
@@ -936,16 +1489,46 @@ export function emptyManifest(): Manifest {
 	};
 }
 
+export type DownSqlPlan = {
+	sql: string[];
+	blocked: DestructiveChange[];
+};
+
+/**
+ * Reverse diff (`next` → `prev`) with data loss accepted. Manual statements
+ * stay in `blocked` and are omitted from `sql`.
+ */
+export function planDownSql(
+	prev: Manifest | null,
+	next: Manifest,
+	dialect?: Dialect,
+): DownSqlPlan {
+	const resolved = dialect ?? postgresDialect;
+	const target = prev ?? emptyManifest();
+	const diff = diffManifest(next, target, resolved);
+	return resolveMigrationSql(diff, next, target, true, resolved);
+}
+
 /** SQL to roll back a forward migration (next → prev). */
 export function buildDownSql(
 	prev: Manifest | null,
 	next: Manifest,
-	dialect: Dialect = postgresDialect,
+	dialect?: Dialect,
 ): string[] {
-	const target = prev ?? emptyManifest();
-	const diff = diffManifest(next, target, dialect);
-	const { sql } = resolveMigrationSql(diff, next, target, true, dialect);
-	return sql;
+	const plan = planDownSql(prev, next, dialect);
+	if (plan.blocked.length > 0) {
+		const details = plan.blocked.map((change) => change.detail).join("; ");
+		throw schemaError(
+			SchemaErrorCode.migration_guard,
+			`Cannot generate down.sql: ${details}`,
+			{},
+			[
+				"The reverse of this migration needs a manual change, so no down.sql was produced.",
+				"Write down.sql by hand if you need to roll it back. migrate down will not restore snapshot.json for the generated file.",
+			],
+		);
+	}
+	return plan.sql;
 }
 
 export function resolveMigrationSql(
@@ -956,10 +1539,8 @@ export function resolveMigrationSql(
 	dialect: Dialect = postgresDialect,
 ): { sql: string[]; blocked: DestructiveChange[] } {
 	if (acceptDataLoss) {
-		const blocked = diff.destructive.filter(
-			(change) =>
-				change.kind === "alter_column_type_manual" ||
-				change.kind === "alter_enum_manual",
+		const blocked = diff.destructive.filter((change) =>
+			isManualDestructiveChange(change.kind),
 		);
 		if (blocked.length === 0) {
 			return { sql: diff.sql, blocked: [] };
@@ -979,16 +1560,8 @@ export function resolveMigrationSql(
 		return { sql: diff.sql, blocked: [] };
 	}
 
-	const prevBySql = tablesBySqlName(prev);
-	const nextBySql = tablesBySqlName(next);
-	const allSqlNames = new Set([...prevBySql.keys(), ...nextBySql.keys()]);
-
 	const safeDiffs: TableDiff[] = [];
-	for (const sqlName of allSqlNames) {
-		const prevTable = prevBySql.get(sqlName);
-		const nextTable = nextBySql.get(sqlName);
-		const tableDiff = diffTable(prevTable, nextTable, prev, next, dialect);
-		if (!tableDiff) continue;
+	for (const tableDiff of diffManifestTables(prev, next, dialect)) {
 		const stripped = stripDestructiveFromDiff(tableDiff, dialect);
 		if (stripped) {
 			safeDiffs.push(stripped);
@@ -1038,10 +1611,7 @@ export function explainNoMigrationSql(
 	}
 
 	for (const change of diff.destructive) {
-		if (
-			change.kind === "alter_column_type_manual" ||
-			change.kind === "alter_enum_manual"
-		) {
+		if (isManualDestructiveChange(change.kind)) {
 			const [warning] = formatDestructiveWarnings([change]);
 			if (warning) {
 				reasons.push(warning);
@@ -1112,7 +1682,11 @@ export function formatDestructiveWarnings(
 			case "alter_primary_key":
 				return `${change.detail} — primary key changes require manual migration`;
 			case "alter_enum_manual":
-				return `${change.detail} — enum value changes require manual migration`;
+				return `${change.detail} — removing or reordering enum values requires a manual migration`;
+			case "add_column_not_null":
+				return `${change.detail} — add a default, or write a manual migration that backfills existing rows`;
+			case "set_not_null":
+				return `${change.detail} — write a manual migration that UPDATEs existing nulls before SET NOT NULL`;
 			default: {
 				const _exhaustive: never = change.kind;
 				return _exhaustive;

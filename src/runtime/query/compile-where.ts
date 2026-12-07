@@ -15,7 +15,7 @@ import type { PluginWhereOperator } from "../../plugins/types.js";
 import { compileError } from "../compile-error.js";
 import { QueryErrorCode } from "../error-codes.js";
 import { didYouMean, suggestWhereOperator } from "../error-hints.js";
-import { findM2M } from "./manifest-lookup.js";
+import { findM2M, tableOwnsFkColumn } from "./manifest-lookup.js";
 import {
 	primaryKeySqlName,
 	requireScalarPrimaryKey,
@@ -621,15 +621,133 @@ function compileToOneParts(
 		scope,
 	);
 	const parentTableIndex = getTableIndex(manifestIndex, parentTable.accessor);
-	const joinCond = ownedFkJoinPredicate(
-		dialect,
-		parentTable,
-		parentTableIndex,
-		parent,
-		relAlias,
-		relation,
-	);
+	const joinCond = tableOwnsFkColumn(parentTable, relation, parentTableIndex)
+		? ownedFkJoinPredicate(
+				dialect,
+				parentTable,
+				parentTableIndex,
+				parent,
+				relAlias,
+				relation,
+			)
+		: inverseFkJoinPredicate(
+				dialect,
+				relAlias,
+				parent,
+				relation,
+				primaryKeySqlName(parentTable),
+			);
 	return { relAlias, joinCond, nested };
+}
+
+const RELATION_FILTER_MODES = ["some", "every", "none", "_count"] as const;
+
+const RELATION_COUNT_COMPARE_OPS = [
+	"equals",
+	"gt",
+	"gte",
+	"lt",
+	"lte",
+] as const;
+
+type RelationCountCompareOp = (typeof RELATION_COUNT_COMPARE_OPS)[number];
+
+function isRelationCountCompareOp(op: string): op is RelationCountCompareOp {
+	return (RELATION_COUNT_COMPARE_OPS as readonly string[]).includes(op);
+}
+
+function compileRelationCountFilter(
+	parentTable: ManifestTable,
+	relation: ManifestRelation,
+	rawSpec: unknown,
+	dialect: Dialect,
+	paramIndex: number,
+	manifest: Manifest,
+	targetTable: ManifestTable,
+	columnRef: (col: ManifestColumn) => string,
+	relAliasSql: string,
+	fromClause: string,
+	joinParts: readonly string[],
+	manifestIndex: ManifestIndex | undefined,
+	aliasScope: WhereAliasScope,
+): CompiledNode {
+	if (!isOperatorObject(rawSpec)) {
+		compileError(
+			`Relation filter "${relation.name}._count" must be an object`,
+			{
+				tableAccessor: parentTable.accessor,
+				tableSqlName: parentTable.sqlName,
+			},
+		);
+	}
+	const unknown = Object.keys(rawSpec).filter(
+		(key) => key !== "where" && !isRelationCountCompareOp(key),
+	);
+	if (unknown[0]) {
+		compileError(
+			`unsupported relation count filter "${unknown[0]}" on "${relation.name}._count"`,
+			{
+				tableAccessor: parentTable.accessor,
+				tableSqlName: parentTable.sqlName,
+				suggestions: suggestWhereOperator(unknown[0], [
+					...RELATION_COUNT_COMPARE_OPS,
+					"where",
+				]),
+			},
+		);
+	}
+	const compareOps = Object.keys(rawSpec).filter(isRelationCountCompareOp);
+	if (compareOps.length === 0) {
+		compileError(
+			`Relation filter "${relation.name}._count" requires at least one of equals, gt, gte, lt, or lte`,
+			{
+				tableAccessor: parentTable.accessor,
+				tableSqlName: parentTable.sqlName,
+			},
+		);
+	}
+	const nestedWhere = rawSpec.where;
+	if (nestedWhere !== undefined && !isOperatorObject(nestedWhere)) {
+		compileError(
+			`Relation filter "${relation.name}._count.where" must be a where object`,
+			{
+				tableAccessor: parentTable.accessor,
+				tableSqlName: parentTable.sqlName,
+			},
+		);
+	}
+	const nested = compileWhereNode(
+		manifest,
+		targetTable,
+		(nestedWhere ?? {}) as Record<string, unknown>,
+		dialect,
+		paramIndex,
+		columnRef,
+		manifestIndex,
+		relAliasSql,
+		aliasScope,
+	);
+	const whereParts = nested.sql ? [...joinParts, nested.sql] : [...joinParts];
+	const countExpr = `(SELECT COUNT(*) FROM ${fromClause} WHERE ${whereParts.join(" AND ")})`;
+	const conditions: string[] = [];
+	const params = [...nested.params];
+	let nextParamIndex = nested.nextParamIndex;
+	for (const op of compareOps) {
+		const value = rawSpec[op];
+		if (typeof value !== "number" || !Number.isFinite(value)) {
+			compileError(
+				`Relation filter "${relation.name}._count.${op}" must be a finite number`,
+				{
+					tableAccessor: parentTable.accessor,
+					tableSqlName: parentTable.sqlName,
+				},
+			);
+		}
+		conditions.push(dialect.whereOperators[op](countExpr, nextParamIndex));
+		params.push(value);
+		nextParamIndex++;
+	}
+	return compiledResult(conditions.join(" AND "), params, nextParamIndex);
 }
 
 function compileRelationCondition(
@@ -679,7 +797,7 @@ function compileRelationCondition(
 
 	if (!isOperatorObject(rawValue) || Array.isArray(rawValue)) {
 		compileError(
-			`Relation filter "${relation.name}" must be an object with some, every, or none`,
+			`Relation filter "${relation.name}" must be an object with some, every, none, or _count`,
 			{
 				tableAccessor: parentTable.accessor,
 				tableSqlName: parentTable.sqlName,
@@ -687,23 +805,25 @@ function compileRelationCondition(
 		);
 	}
 
-	const relationModes = ["some", "every", "none"] as const;
-	const modes = relationModes.filter((key) => key in rawValue);
+	const modes = RELATION_FILTER_MODES.filter((key) => key in rawValue);
 	if (modes.length !== 1) {
 		const hintKey = Object.keys(rawValue)[0] ?? "some";
 		compileError(
-			`Relation filter "${relation.name}" requires exactly one of some, every, or none`,
+			`Relation filter "${relation.name}" requires exactly one of some, every, none, or _count`,
 			{
 				tableAccessor: parentTable.accessor,
 				tableSqlName: parentTable.sqlName,
-				suggestions: suggestWhereOperator(hintKey, relationModes),
+				suggestions: suggestWhereOperator(
+					hintKey,
+					RELATION_FILTER_MODES,
+				),
 			},
 		);
 	}
 	const mode = modes[0];
 	if (!mode) {
 		compileError(
-			`Relation filter "${relation.name}" requires exactly one of some, every, or none`,
+			`Relation filter "${relation.name}" requires exactly one of some, every, none, or _count`,
 			{
 				tableAccessor: parentTable.accessor,
 				tableSqlName: parentTable.sqlName,
@@ -717,18 +837,10 @@ function compileRelationCondition(
 			{
 				tableAccessor: parentTable.accessor,
 				tableSqlName: parentTable.sqlName,
-				suggestions: suggestWhereOperator(extraKeys[0], relationModes),
-			},
-		);
-	}
-
-	const nestedWhere = rawValue[mode];
-	if (nestedWhere !== undefined && !isOperatorObject(nestedWhere)) {
-		compileError(
-			`Relation filter "${relation.name}.${mode}" must be a where object`,
-			{
-				tableAccessor: parentTable.accessor,
-				tableSqlName: parentTable.sqlName,
+				suggestions: suggestWhereOperator(
+					extraKeys[0],
+					RELATION_FILTER_MODES,
+				),
 			},
 		);
 	}
@@ -736,17 +848,6 @@ function compileRelationCondition(
 	const relAlias = nextRelAlias(scope);
 	const columnRef = (col: ManifestColumn) =>
 		`${dialect.quoteIdentifier(relAlias)}.${dialect.quoteIdentifier(col.sqlName)}`;
-	const nested = compileWhereNode(
-		manifest,
-		targetTable,
-		(nestedWhere ?? {}) as Record<string, unknown>,
-		dialect,
-		paramIndex,
-		columnRef,
-		manifestIndex,
-		dialect.quoteIdentifier(relAlias),
-		scope,
-	);
 
 	let fromClause: string;
 	const joinParts: string[] = [];
@@ -777,6 +878,46 @@ function compileRelationCondition(
 			),
 		);
 	}
+
+	if (mode === "_count") {
+		return compileRelationCountFilter(
+			parentTable,
+			relation,
+			rawValue._count,
+			dialect,
+			paramIndex,
+			manifest,
+			targetTable,
+			columnRef,
+			dialect.quoteIdentifier(relAlias),
+			fromClause,
+			joinParts,
+			manifestIndex,
+			scope,
+		);
+	}
+
+	const nestedWhere = rawValue[mode];
+	if (nestedWhere !== undefined && !isOperatorObject(nestedWhere)) {
+		compileError(
+			`Relation filter "${relation.name}.${mode}" must be a where object`,
+			{
+				tableAccessor: parentTable.accessor,
+				tableSqlName: parentTable.sqlName,
+			},
+		);
+	}
+	const nested = compileWhereNode(
+		manifest,
+		targetTable,
+		(nestedWhere ?? {}) as Record<string, unknown>,
+		dialect,
+		paramIndex,
+		columnRef,
+		manifestIndex,
+		dialect.quoteIdentifier(relAlias),
+		scope,
+	);
 
 	switch (mode) {
 		case "some":
@@ -836,7 +977,7 @@ export type UpdateJoinEntry = {
 
 /**
  * Partition top-level to-one relation filters (JOIN candidates) out of an
- * update `where`. To-many (`some`/`every`/`none`), M2M, combinators, and
+ * update `where`. To-many (`some`/`every`/`none`/`_count`), M2M, combinators, and
  * malformed values stay in `restWhere` for the regular `EXISTS` path, so
  * error behavior is unchanged.
  */
@@ -1173,6 +1314,14 @@ function logicalShapeKey(combinator: "AND" | "OR", value: unknown[]): string {
 		.join(",")}`;
 }
 
+function relationCountShapeKey(key: string, spec: unknown): string {
+	if (!isOperatorObject(spec)) return `${key}:rel:_count`;
+	const compareOps = Object.keys(spec).filter((op) => op !== "where");
+	const nested = spec.where;
+	const wherePart = isOperatorObject(nested) ? whereShapeKey(nested) : "{}";
+	return `${key}:rel:_count:${compareOps.join(",")}:${wherePart}`;
+}
+
 export function whereShapeKey(where: Record<string, unknown>): string {
 	const parts: string[] = [];
 	for (const [key, value] of Object.entries(where)) {
@@ -1196,7 +1345,17 @@ export function whereShapeKey(where: Record<string, unknown>): string {
 			// shape key has to match or permuted operator objects would hit
 			// a cached shell whose placeholders bind the wrong values.
 			const ops = Object.keys(value);
-			if (
+			if (ops.includes("_count")) {
+				const mixed = ops.filter(
+					(op) => op === "some" || op === "every" || op === "none",
+				);
+				const countPart = relationCountShapeKey(key, value._count);
+				parts.push(
+					mixed.length > 0
+						? `${countPart}+${mixed.join(",")}`
+						: countPart,
+				);
+			} else if (
 				ops.some(
 					(op) => op === "some" || op === "every" || op === "none",
 				)
@@ -1454,18 +1613,43 @@ export function parseOrderDirection(direction: string): "ASC" | "DESC" {
 	}
 }
 
-export function compileOrderBy(
+export type OrderByItem = {
+	expression: string;
+	direction: "ASC" | "DESC";
+	nullable: boolean;
+};
+
+/**
+ * Nullable keys sort like PostgreSQL on every dialect: `ASC` is NULLS LAST
+ * and `DESC` is NULLS FIRST. MySQL and MariaDB have no NULLS clause, so a
+ * leading `(col IS NULL)` sort expresses the same order.
+ */
+export function compileOrderedExpression(
+	dialect: Dialect,
+	expression: string,
+	direction: "ASC" | "DESC",
+	nullable: boolean,
+): string {
+	if (!nullable) return `${expression} ${direction}`;
+	if (isMysqlFamilyDialect(dialect)) {
+		return `(${expression} IS NULL) ${direction}, ${expression} ${direction}`;
+	}
+	const nulls = direction === "ASC" ? "NULLS LAST" : "NULLS FIRST";
+	return `${expression} ${direction} ${nulls}`;
+}
+
+export function compileOrderByItems(
 	table: ManifestTable,
 	orderBy: OrderByInput | undefined,
 	tableAlias?: string,
 	manifestIndex?: ManifestIndex,
 	dialect: Dialect = postgresDialect,
-): string {
-	if (!orderBy || Object.keys(orderBy).length === 0) return "";
+): OrderByItem[] {
+	if (!orderBy || Object.keys(orderBy).length === 0) return [];
 
 	const tableIndex = getTableIndex(manifestIndex, table.accessor);
 	const prefix = tableAlias ? `${dialect.quoteIdentifier(tableAlias)}.` : "";
-	const parts: string[] = [];
+	const items: OrderByItem[] = [];
 	for (const [tsKey, direction] of Object.entries(orderBy)) {
 		if (tsKey === "_count" || typeof direction !== "string") continue;
 		const col = requireTsColumn(
@@ -1475,11 +1659,40 @@ export function compileOrderBy(
 			"orderBy",
 			"select",
 		);
-		const dir = parseOrderDirection(direction);
-		parts.push(`${prefix}${dialect.quoteIdentifier(col.sqlName)} ${dir}`);
+		items.push({
+			expression: `${prefix}${dialect.quoteIdentifier(col.sqlName)}`,
+			direction: parseOrderDirection(direction),
+			nullable: col.nullable,
+		});
 	}
+	return items;
+}
 
-	return parts.length > 0 ? `ORDER BY ${parts.join(", ")}` : "";
+export function compileOrderBy(
+	table: ManifestTable,
+	orderBy: OrderByInput | undefined,
+	tableAlias?: string,
+	manifestIndex?: ManifestIndex,
+	dialect: Dialect = postgresDialect,
+): string {
+	const items = compileOrderByItems(
+		table,
+		orderBy,
+		tableAlias,
+		manifestIndex,
+		dialect,
+	);
+	if (items.length === 0) return "";
+	return `ORDER BY ${items
+		.map((item) =>
+			compileOrderedExpression(
+				dialect,
+				item.expression,
+				item.direction,
+				item.nullable,
+			),
+		)
+		.join(", ")}`;
 }
 
 export function normalizeSelectColumns(
@@ -1655,6 +1868,108 @@ export function normalizeLimitOffset(value: unknown, label: string): number {
 	return value;
 }
 
+/** Largest MySQL/MariaDB LIMIT. Those dialects reject OFFSET without LIMIT. */
+export const MYSQL_FAMILY_MAX_LIMIT = "18446744073709551615";
+
+export function limitOffsetSuffix(
+	dialect: Dialect,
+	take: number | undefined,
+	skip: number | undefined,
+	options?: { omitZeroOffset?: boolean },
+): string {
+	const takeN =
+		take !== undefined ? normalizeLimitOffset(take, "take") : undefined;
+	const skipN =
+		skip !== undefined ? normalizeLimitOffset(skip, "skip") : undefined;
+	const emitOffset =
+		skipN !== undefined && (options?.omitZeroOffset !== true || skipN > 0);
+	let sql = "";
+	if (takeN !== undefined) {
+		sql += ` LIMIT ${takeN}`;
+	} else if (emitOffset && isMysqlFamilyDialect(dialect)) {
+		sql += ` LIMIT ${MYSQL_FAMILY_MAX_LIMIT}`;
+	}
+	if (emitOffset && skipN !== undefined) {
+		sql += ` OFFSET ${skipN}`;
+	}
+	return sql;
+}
+
+function splitOrderList(body: string): string[] {
+	const items: string[] = [];
+	let depth = 0;
+	let start = 0;
+	for (let i = 0; i < body.length; i++) {
+		const char = body[i];
+		if (char === "(") {
+			depth++;
+			continue;
+		}
+		if (char === ")") {
+			depth = Math.max(0, depth - 1);
+			continue;
+		}
+		if (char === "," && depth === 0) {
+			items.push(body.slice(start, i));
+			start = i + 1;
+		}
+	}
+	items.push(body.slice(start));
+	return items;
+}
+
+function parseOrderItem(item: string):
+	| {
+			expression: string;
+			direction: "ASC" | "DESC";
+			nulls?: "NULLS FIRST" | "NULLS LAST";
+	  }
+	| undefined {
+	const match = /^(.*)\s+(ASC|DESC)(?:\s+(NULLS FIRST|NULLS LAST))?$/i.exec(
+		item.trim(),
+	);
+	const expression = match?.[1]?.trim();
+	const direction = match?.[2]?.toUpperCase();
+	const nulls = match?.[3]?.toUpperCase();
+	if (!expression || (direction !== "ASC" && direction !== "DESC")) {
+		return undefined;
+	}
+	if (nulls === "NULLS FIRST" || nulls === "NULLS LAST") {
+		return { expression, direction, nulls };
+	}
+	return { expression, direction };
+}
+
+/**
+ * The SQLite distinct wrapper selects output names (`created_at` AS `createdAt`).
+ * The outer ORDER BY must use those names. The window still sorts the base table.
+ */
+function orderByDerivedOutputs(
+	table: ManifestTable,
+	orderSql: string,
+	dialect: Dialect,
+): string {
+	const head = /^\s*ORDER BY\s+/i.exec(orderSql);
+	if (!head?.[0]) return orderSql;
+	const tableIdent = dialect.quoteIdentifier(table.sqlName);
+	const items = splitOrderList(orderSql.slice(head[0].length)).map((item) => {
+		const parsed = parseOrderItem(item);
+		if (!parsed) return item.trim();
+		const nulls = parsed.nulls ? ` ${parsed.nulls}` : "";
+		for (const col of table.columns) {
+			const sqlIdent = dialect.quoteIdentifier(col.sqlName);
+			if (
+				parsed.expression === sqlIdent ||
+				parsed.expression === `${tableIdent}.${sqlIdent}`
+			) {
+				return `${dialect.quoteIdentifier(col.tsName)} ${parsed.direction}${nulls}`;
+			}
+		}
+		return `${parsed.expression} ${parsed.direction}${nulls}`;
+	});
+	return `ORDER BY ${items.join(", ")}`;
+}
+
 export function buildFindManyQuery(
 	table: ManifestTable,
 	whereSql: string,
@@ -1730,13 +2045,13 @@ export function buildFindManyQuery(
 		sql = `SELECT * FROM (${sql}) AS ${alias} WHERE ${alias}.${rn} = 1`;
 	}
 
-	if (orderSql) sql += ` ${orderSql}`;
-	if (take !== undefined) {
-		sql += ` LIMIT ${normalizeLimitOffset(take, "take")}`;
+	if (orderSql) {
+		const outerOrder = sqliteDistinct
+			? orderByDerivedOutputs(table, orderSql, dialect)
+			: orderSql;
+		sql += ` ${outerOrder}`;
 	}
-	if (skip !== undefined) {
-		sql += ` OFFSET ${normalizeLimitOffset(skip, "skip")}`;
-	}
+	sql += limitOffsetSuffix(dialect, take, skip);
 
 	return sql;
 }
