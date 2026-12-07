@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.3
+
+### Fixed
+
+- `.env` values expand `$NAME` and `${NAME}`, including nested references. A `DATABASE_URL` that Bun already stored as the raw line, or only partly expanded, is expanded before `pg` parses it.
+
 ## 0.10.2
 
 ### Changed
