@@ -2582,7 +2582,7 @@ neoorm migrate dev
 
 ## CLI reference
 
-Commands that read `neoorm.config.ts` load `.env` from the current working directory first. Existing environment variables take precedence.
+Commands that read `neoorm.config.ts` load `.env` from the current working directory first. A different value already in the environment wins. `$NAME` and `${NAME}` in values are expanded, including when that variable is already set to the raw `.env` line.
 
 ## `neoorm init`
 
@@ -2822,7 +2822,9 @@ export default defineConfig({
 });
 ```
 
-CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. Variables already present in the environment are not overwritten. The URL stored on the manifest / `snapshot.json` is only the fallback when `DATABASE_URL` is unset.
+CLI commands load `.env` from the project directory before evaluating this file, so `process.env.DATABASE_URL` is set after `cp .env.example .env`. `createNeoOrmClient` (including the generated `db`) does the same from `process.cwd()` before it picks a connection URL, so a later `.env` edit is used without regenerating. A value already in the environment wins when it is different from the `.env` line. The URL stored on the manifest / `snapshot.json` is only the fallback when `DATABASE_URL` is unset.
+
+`$NAME` and `${NAME}` expand, including names defined later in the file and references whose values are themselves references. `${NAME:-default}` uses `default` only when `NAME` is unset; an empty value stays empty. `\$` is a literal `$`. Unset names become an empty string. A cycle is left as `${NAME}`. Bun loads `.env` on its own and will not replace a variable that is already set, so a `DATABASE_URL` that is still `postgresql://${POSTGRES_USER}:@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}` (or only partly expanded, with `${...}` left in the host) stays invalid and `pg` throws `Invalid URL`. NeoOrm expands that line itself. A `$` that should stay in the value (for example inside a password) has to be written `\$`.
 
 ## Options
 
