@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.4
+
+### Added
+
+- `text` and `citext` `.in(values)` emit `CHECK (col IN (...))` on every dialect and a hoisted enum validator. The column stays text and the model type stays `string`.
+- Numeric `.in(values)` emits an unquoted `IN` list. Validators are a literal or a union of literals. The model type stays `number`, `bigint`, or `string` for `decimal`.
+- Numeric `.between(min, max)` and `.nonNegative()` emit inclusive CHECK bounds (`col >= 0`, distinct from `.positive()`).
+
+### Fixed
+
+- `table()` accepts a column named `kind`.
+
 ## 0.10.3
 
 ### Fixed
