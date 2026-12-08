@@ -23,24 +23,46 @@ function lengthFunction(provider?: DatabaseProvider): "char_length" | "length" {
 	return isSqliteProvider(provider) ? "length" : "char_length";
 }
 
-function formatCheckLiteral(value: number | bigint | string): string {
+/** SQL numeric literal for CHECK bounds, or `undefined` when `value` is not one. */
+export function numericLiteralKey(
+	value: number | bigint | string,
+): string | undefined {
 	if (typeof value === "bigint") {
 		return value.toString();
 	}
 	if (typeof value === "number") {
-		if (!Number.isFinite(value)) {
-			throw new Error(`Invalid numeric constraint value: ${value}`);
-		}
+		if (!Number.isFinite(value)) return undefined;
 		return String(value);
 	}
-	if (!/^-?\d+(\.\d+)?$/.test(value)) {
+	if (!/^-?\d+(\.\d+)?$/.test(value)) return undefined;
+	return value;
+}
+
+function formatCheckLiteral(value: number | bigint | string): string {
+	const key = numericLiteralKey(value);
+	if (key === undefined) {
+		if (typeof value === "number") {
+			throw new Error(`Invalid numeric constraint value: ${value}`);
+		}
 		throw new Error(`Invalid decimal constraint value: ${value}`);
 	}
-	return value;
+	return key;
 }
 
 function andExpressions(left: string | undefined, right: string): string {
 	return left ? `(${left}) AND (${right})` : right;
+}
+
+/** Compile `CHECK (col IN (...))`. Preserves value order; escapes single quotes only. */
+export function compileInCheckExpression(
+	sqlName: string,
+	values: readonly string[],
+	provider?: DatabaseProvider,
+): string {
+	const quoted = values
+		.map((value) => `'${value.replace(/'/g, "''")}'`)
+		.join(", ");
+	return `${quoteSqlColumn(sqlName, provider)} IN (${quoted})`;
 }
 
 function assertPositiveInteger(
@@ -78,9 +100,12 @@ export function compileColumnCheckConstraints(
 		| "checkMin"
 		| "checkMax"
 		| "checkPositive"
+		| "checkNonNegative"
 		| "checkMinLength"
 		| "checkMaxLength"
 		| "checkNotEmpty"
+		| "checkIn"
+		| "checkInNumber"
 	>,
 	provider?: DatabaseProvider,
 ): string | undefined {
@@ -130,6 +155,10 @@ export function compileColumnCheckConstraints(
 		parts.push(`${quoted} > 0`);
 	}
 
+	if (meta.checkNonNegative) {
+		parts.push(`${quoted} >= 0`);
+	}
+
 	if (meta.checkMin !== undefined) {
 		parts.push(`${quoted} >= ${formatCheckLiteral(meta.checkMin)}`);
 	}
@@ -147,6 +176,84 @@ export function compileColumnCheckConstraints(
 				`Column "${col.tsName}": min (${meta.checkMin}) cannot exceed max (${meta.checkMax})`,
 			);
 		}
+	}
+
+	if (meta.checkIn !== undefined) {
+		const values = meta.checkIn;
+		if (values.length === 0) {
+			throw schemaError(
+				SchemaErrorCode.invalid_column,
+				`Column "${col.tsName}": in() requires at least one value`,
+			);
+		}
+		if (values.some((value) => typeof value !== "string")) {
+			throw schemaError(
+				SchemaErrorCode.invalid_column,
+				`Column "${col.tsName}": in() values must be strings`,
+			);
+		}
+		if (new Set(values).size !== values.length) {
+			throw schemaError(
+				SchemaErrorCode.invalid_column,
+				`Column "${col.tsName}": in() values must be unique`,
+			);
+		}
+		parts.push(compileInCheckExpression(col.sqlName, values, provider));
+	}
+
+	if (meta.checkInNumber !== undefined) {
+		const values = meta.checkInNumber;
+		if (values.length === 0) {
+			throw schemaError(
+				SchemaErrorCode.invalid_column,
+				`Column "${col.tsName}": in() requires at least one value`,
+			);
+		}
+		const integerKind =
+			col.kind === "int" ||
+			col.kind === "serial" ||
+			col.kind === "bigint";
+		const safeIntegerKind = col.kind === "int" || col.kind === "serial";
+		const keys: string[] = [];
+		for (const value of values) {
+			if (
+				typeof value !== "number" &&
+				typeof value !== "bigint" &&
+				typeof value !== "string"
+			) {
+				throw schemaError(
+					SchemaErrorCode.invalid_column,
+					`Column "${col.tsName}": in() values must be numbers`,
+				);
+			}
+			const key = numericLiteralKey(value);
+			if (key === undefined) {
+				throw schemaError(
+					SchemaErrorCode.invalid_column,
+					`Column "${col.tsName}": in() values must be numbers`,
+				);
+			}
+			if (integerKind && !/^-?\d+$/.test(key)) {
+				throw schemaError(
+					SchemaErrorCode.invalid_column,
+					`Column "${col.tsName}": in() values must be integers`,
+				);
+			}
+			if (safeIntegerKind && !Number.isSafeInteger(Number(key))) {
+				throw schemaError(
+					SchemaErrorCode.invalid_column,
+					`Column "${col.tsName}": in() values must be safe integers`,
+				);
+			}
+			keys.push(key);
+		}
+		if (new Set(keys).size !== keys.length) {
+			throw schemaError(
+				SchemaErrorCode.invalid_column,
+				`Column "${col.tsName}": in() values must be unique`,
+			);
+		}
+		parts.push(`${quoted} IN (${keys.join(", ")})`);
 	}
 
 	let compiled = parts.length > 0 ? parts.join(" AND ") : undefined;
@@ -168,6 +275,10 @@ export type TextConstraintMethods = {
 	email(): ColumnBuilder<unknown, ColumnMeta> & TextConstraintMethods;
 	/** Require a URL in generated validation schemas (not a SQL CHECK). */
 	url(): ColumnBuilder<unknown, ColumnMeta> & TextConstraintMethods;
+	/** Restrict values with `CHECK (col IN (...))`. Stays `text`/`citext`; does not follow enum mode. */
+	in(
+		values: readonly [string, ...string[]],
+	): ColumnBuilder<unknown, ColumnMeta> & TextConstraintMethods;
 };
 
 export type NumericConstraintMethods = {
@@ -178,6 +289,21 @@ export type NumericConstraintMethods = {
 		n: number | bigint | string,
 	): ColumnBuilder<unknown, ColumnMeta> & NumericConstraintMethods;
 	positive(): ColumnBuilder<unknown, ColumnMeta> & NumericConstraintMethods;
+	/** Require values >= 0 via CHECK. */
+	nonNegative(): ColumnBuilder<unknown, ColumnMeta> &
+		NumericConstraintMethods;
+	/** Require min <= value <= max via CHECK. */
+	between(
+		min: number | bigint | string,
+		max: number | bigint | string,
+	): ColumnBuilder<unknown, ColumnMeta> & NumericConstraintMethods;
+	/** Restrict values with `CHECK (col IN (...))`. */
+	in(
+		values: readonly [
+			number | bigint | string,
+			...(number | bigint | string)[],
+		],
+	): ColumnBuilder<unknown, ColumnMeta> & NumericConstraintMethods;
 };
 
 /** Text/citext length constraint helpers. */
@@ -214,6 +340,10 @@ export function createTextConstraintExtras<TValue, TMeta extends ColumnMeta>(
 		url() {
 			return rebuild({ ...meta, checkUrl: true } as TMeta);
 		},
+		/** Restrict values with `CHECK (col IN (...))`. Stays `text`/`citext`; does not follow enum mode. */
+		in(values: readonly [string, ...string[]]) {
+			return rebuild({ ...meta, checkIn: [...values] } as TMeta);
+		},
 	};
 }
 
@@ -236,6 +366,23 @@ export function createNumericConstraintExtras<TValue, TMeta extends ColumnMeta>(
 		/** Require values > 0 via CHECK. */
 		positive() {
 			return rebuild({ ...meta, checkPositive: true } as TMeta);
+		},
+		/** Require values >= 0 via CHECK. */
+		nonNegative() {
+			return rebuild({ ...meta, checkNonNegative: true } as TMeta);
+		},
+		/** Require min <= value <= max via CHECK. */
+		between(min: number | bigint | string, max: number | bigint | string) {
+			return rebuild({ ...meta, checkMin: min, checkMax: max } as TMeta);
+		},
+		/** Restrict values with `CHECK (col IN (...))`. */
+		in(
+			values: readonly [
+				number | bigint | string,
+				...(number | bigint | string)[],
+			],
+		) {
+			return rebuild({ ...meta, checkInNumber: [...values] } as TMeta);
 		},
 	};
 }

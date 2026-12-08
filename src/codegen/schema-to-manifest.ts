@@ -28,6 +28,7 @@ import {
 } from "../plugins/registry.js";
 import type { NeoOrmPlugin } from "../plugins/types.js";
 import { schemaError } from "../runtime/error-builders.js";
+import { SchemaErrorCode } from "../runtime/error-codes.js";
 import {
 	didYouMean,
 	formatCandidateList,
@@ -40,7 +41,8 @@ import { resolveFkTargetSqlColumn } from "../runtime/query/primary-key.js";
 import type { ColumnBuilder, ColumnMeta } from "../schema/column.js";
 import {
 	compileColumnCheckConstraints,
-	quoteSqlColumn,
+	compileInCheckExpression,
+	numericLiteralKey,
 } from "../schema/column-constraints.js";
 import type { SchemaDef } from "../schema/define-schema.js";
 import type { ManyToManyExtra } from "../schema/many-to-many.js";
@@ -80,17 +82,6 @@ export type SchemaToManifestOptions = {
 };
 
 const POSTGIS_COLUMN_KINDS = new Set(["geometry", "geography", "point"]);
-
-function buildEnumCheckExpression(
-	sqlName: string,
-	values: readonly string[],
-	provider?: DatabaseProvider,
-): string {
-	const quoted = values
-		.map((value) => `'${value.replace(/'/g, "''")}'`)
-		.join(", ");
-	return `${quoteSqlColumn(sqlName, provider)} IN (${quoted})`;
-}
 
 type SqlNameCollision = {
 	kind: "exact" | "case";
@@ -213,7 +204,7 @@ function finalizeEnumColumns(
 				if (col.kind === "enumArray") {
 					continue;
 				}
-				const enumCheck = buildEnumCheckExpression(
+				const enumCheck = compileInCheckExpression(
 					col.sqlName,
 					values,
 					provider,
@@ -1056,8 +1047,53 @@ function columnToManifest(
 	if (compiledCheck !== undefined) {
 		result.checkExpression = compiledCheck;
 	}
+	if (
+		meta.checkIn !== undefined &&
+		meta.defaultValue !== undefined &&
+		meta.defaultValue !== null &&
+		!(
+			typeof meta.defaultValue === "string" &&
+			meta.checkIn.includes(meta.defaultValue)
+		)
+	) {
+		throw schemaError(
+			SchemaErrorCode.invalid_column,
+			`Column "${tsName}": default value ${JSON.stringify(meta.defaultValue)} is not listed in in()`,
+		);
+	}
+	if (
+		meta.checkInNumber !== undefined &&
+		meta.defaultValue !== undefined &&
+		meta.defaultValue !== null &&
+		!defaultListedInNumeric(meta.checkInNumber, meta.defaultValue)
+	) {
+		const shown =
+			typeof meta.defaultValue === "bigint"
+				? `${meta.defaultValue}n`
+				: JSON.stringify(meta.defaultValue);
+		throw schemaError(
+			SchemaErrorCode.invalid_column,
+			`Column "${tsName}": default value ${shown} is not listed in in()`,
+		);
+	}
 	copyStructuredConstraints(result, meta);
 	return result;
+}
+
+function defaultListedInNumeric(
+	values: readonly (number | bigint | string)[],
+	value: unknown,
+): boolean {
+	if (
+		typeof value !== "number" &&
+		typeof value !== "bigint" &&
+		typeof value !== "string"
+	) {
+		return false;
+	}
+	const needle = numericLiteralKey(value);
+	if (needle === undefined) return false;
+	return values.some((entry) => numericLiteralKey(entry) === needle);
 }
 
 function jsonSafeConstraint(value: number | bigint | string): number | string {
@@ -1077,6 +1113,9 @@ function copyStructuredConstraints(
 	if (meta.checkPositive === true) {
 		result.checkPositive = true;
 	}
+	if (meta.checkNonNegative === true) {
+		result.checkNonNegative = true;
+	}
 	if (meta.checkMinLength !== undefined) {
 		result.checkMinLength = meta.checkMinLength;
 	}
@@ -1085,6 +1124,14 @@ function copyStructuredConstraints(
 	}
 	if (meta.checkNotEmpty === true) {
 		result.checkNotEmpty = true;
+	}
+	if (meta.checkIn !== undefined) {
+		result.checkIn = [...meta.checkIn];
+	}
+	if (meta.checkInNumber !== undefined) {
+		result.checkInNumber = meta.checkInNumber.map((value) =>
+			jsonSafeConstraint(value),
+		);
 	}
 	if (meta.checkEmail === true) {
 		result.checkEmail = true;

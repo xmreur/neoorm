@@ -119,9 +119,12 @@ Typed schema helpers map into Elysia `t`:
 | `email` / `*Email` column names, or `.email()` on `text` / `citext` | `t.String({ format: "email" })` |
 | `url` / `*Url` column names, or `.url()` on `text` / `citext` | `t.String({ format: "uri" })` |
 | `.min()` / `.max()` / `.positive()` on int/serial | `t.Integer({ minimum, maximum, exclusiveMinimum: 0 })` |
+| `.nonNegative()` / `.between(min, max)` | same as `.min(0)` / `.min().max()` |
 | same helpers on `bigint` | `t.BigInt({ minimum, maximum, exclusiveMinimum: 0n })` |
 | same helpers on `decimal()` | `t.Transform(t.String()).Decode(...)` |
 | `enumType([...])` | hoisted `t.UnionEnum` |
+| `.in(values)` on `text` / `citext` | hoisted `t.UnionEnum` |
+| `.in(values)` on numeric columns | `t.Literal` or `t.Union` of `t.Literal` |
 | `json()` / `jsonb()` with no type arg | `t.Record(t.String(), t.Unknown())` |
 | `jsonb<Record<string, unknown>>()` | `t.Record(t.String(), t.Unknown())` |
 | `jsonb<{ featured: boolean }>()` (inline object type) | `t.Object({ featured: t.Boolean(), … })` |

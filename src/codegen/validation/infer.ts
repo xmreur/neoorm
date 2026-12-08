@@ -62,7 +62,8 @@ export type InferValidationType<T extends ValidationType> = T extends {
 														value: infer V extends
 															| string
 															| number
-															| boolean;
+															| boolean
+															| bigint;
 													}
 												? V
 												: T extends {

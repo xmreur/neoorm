@@ -1161,7 +1161,7 @@ export function decimal(
 /** Alias for {@link decimal}. */
 export function numeric(
 	options?: DecimalOptions,
-): ColumnBuilder<string | null, ColumnMeta & { kind: "decimal" }> {
+): NumericColumnBuilder<string | null, ColumnMeta & { kind: "decimal" }> {
 	return decimal(options);
 }
 

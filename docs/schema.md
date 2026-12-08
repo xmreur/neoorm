@@ -72,7 +72,7 @@ Column field names use camelCase in TypeScript. By default SQL column names are 
 | `citext()` | `CITEXT` | `string \| null` | Requires `citext` extension |
 | `tsvector()` | `TSVECTOR` | `string \| null` | Full-text document; `TEXT` on SQLite/MySQL. See [Full-text search](#full-text-search) |
 
-All column builders support `.notNull()`, `.unique()`, `.default(value)`, `.primary()`, `.map(name)`, `.hidden()`, `.index()`, and `.check("sql expression")`. Text columns add `.maxLength()`, `.minLength()`, `.notEmpty()`, `.email()`, and `.url()`. Numeric columns (`int`, `bigint`, `serial`, `decimal`, `real`, `double`) add `.min()`, `.max()`, and `.positive()`.
+All column builders support `.notNull()`, `.unique()`, `.default(value)`, `.primary()`, `.map(name)`, `.hidden()`, `.index()`, and `.check("sql expression")`. Text columns add `.maxLength()`, `.minLength()`, `.notEmpty()`, `.email()`, `.url()`, and `.in(values)`. Numeric columns (`int`, `bigint`, `serial`, `decimal`, `real`, `double`) add `.min()`, `.max()`, `.positive()`, `.nonNegative()`, `.between(min, max)`, and `.in(values)`.
 
 `.hidden()` marks a column as sensitive. It is omitted from default query output on the root table and on nested `with` includes. Pass `includeHidden: true` when the app needs the value (for example password verification on login). Use `.strip()` to remove any remaining sensitive fields before JSON responses. See [Eager loading & projection](loading.md#sensitive-columns-hidden-and-api-responses-strip).
 
@@ -130,8 +130,12 @@ Use `.check("sql expression")` for custom CHECK constraints, or the typed helper
 | `.notEmpty()` | `text`, `citext` | CHECK | CHECK |
 | `.email()` | `text`, `citext` | — | — |
 | `.url()` | `text`, `citext` | — | — |
+| `.in(values)` | `text`, `citext` | `CHECK (col IN (...))` | `CHECK (col IN (...))` |
 | `.min(n)` / `.max(n)` | `int`, `bigint`, `serial`, `decimal` | CHECK | CHECK |
-| `.positive()` | same numeric types | CHECK | CHECK |
+| `.positive()` | same numeric types | CHECK (`col > 0`) | CHECK |
+| `.nonNegative()` | `int`, `bigint`, `serial`, `decimal`, `real`, `double` | CHECK (`col >= 0`) | CHECK |
+| `.between(min, max)` | same numeric types | CHECK | CHECK |
+| `.in(values)` | same numeric types | `CHECK (col IN (...))` | `CHECK (col IN (...))` |
 
 ```ts
 email: text({ maxLength: 255 }).notNull().unique()
@@ -139,13 +143,21 @@ title: text().notNull().minLength(1).maxLength(200)
 bio: text().notEmpty()
 handle: text().notNull().email()
 website: text().notNull().url()
+type: text().notNull().in(["email_verification", "password_reset"])
 views: int().notNull().min(0)
+qty: int().notNull().nonNegative()
+priority: int().notNull().between(1, 5)
+code: int().notNull().in([200, 404, 500])
 price: decimal({ precision: 10, scale: 2 }).notNull().positive()
 ```
 
 `.email()` and `.url()` are validation-only: they do not emit a SQL CHECK. With [`generate.zod`](zod.md), [`generate.typebox`](typebox.md), or [`generate.elysia`](elysia.md), columns named `email` or ending in `Email` (`contactEmail`) become email-format strings, and columns named `url` or ending in `Url` (`avatarUrl`) become URL-format strings. You can also mark any `text` / `citext` column with `.email()` or `.url()`. Foreign keys follow the **referenced** column (`authorEmail` pointing at a uuid PK stays a uuid).
 
 `citext` length helpers use CHECK only (no `VARCHAR`). NULL still bypasses CHECK — pair `.notEmpty()` with `.notNull()` to reject empty strings.
+
+`.in(values)` is a schema CHECK, not the where operator `in`. On `text` and `citext` it always emits `CHECK ("col" IN ('a', 'b'))` on every dialect, including when `datasource.enum` is `union` or `native`. The column stays `text` or `citext` and the model type stays `string`, unlike `enumType()`. Empty lists and duplicate values are rejected when the schema is compiled. A non-null `.default()` must be one of the values. Generated Zod, TypeBox, and Elysia schemas are an enum of those values; chained length and email/url helpers still affect SQL (length) or are superseded on the validator (email/url).
+
+On numeric columns, `.in(values)` emits unquoted literals: `CHECK ("col" IN (1, 2))`. The column kind and model type stay `number`, `bigint`, or `string` for `decimal`. Integer columns reject fractions; `int` and `serial` also reject values outside the safe integer range. `.between(min, max)` is inclusive `.min(min).max(max)`. `.nonNegative()` is `col >= 0`, distinct from `.positive()` (`col > 0`). Generated validators for numeric `.in(values)` are a literal or a union of literals. Chained `.min()`, `.max()`, `.positive()`, and `.nonNegative()` still affect SQL.
 
 Custom `.check()` expressions are combined with helpers and enum `check` mode using AND. Prefer helpers over raw SQL so constraints use the mapped SQL column name after `.map()`.
 
@@ -245,7 +257,7 @@ status: enumType(["draft", "published", "archived"])
   .default("draft"),
 ```
 
-`datasource.enum` in config: `check` (default), `union`, or `native` (PostgreSQL `CREATE TYPE` / MySQL and MariaDB column `ENUM`).
+`datasource.enum` in config: `check` (default), `union`, or `native` (PostgreSQL `CREATE TYPE` / MySQL and MariaDB column `ENUM`). A text or citext column that must stay `TEXT` and always emit `IN` uses `.in([...])` instead of `enumType()`.
 
 ## PostgreSQL extensions
 

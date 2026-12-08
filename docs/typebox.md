@@ -112,9 +112,12 @@ Typed schema helpers map into TypeBox:
 | `email` / `*Email` column names, or `.email()` on `text` / `citext` | `Type.String({ format: "email" })` |
 | `url` / `*Url` column names, or `.url()` on `text` / `citext` | `Type.String({ format: "url" })` |
 | `.min()` / `.max()` / `.positive()` on int/serial | `Type.Integer({ minimum, maximum, exclusiveMinimum: 0 })` |
+| `.nonNegative()` / `.between(min, max)` | same as `.min(0)` / `.min().max()` |
 | same helpers on `bigint` | `Type.BigInt({ minimum, maximum, exclusiveMinimum: 0n })` |
 | same helpers on `decimal()` | `Type.Refine(Type.String(), …)` |
 | `enumType([...])` | hoisted `Type.Enum` |
+| `.in(values)` on `text` / `citext` | hoisted `Type.Enum` |
+| `.in(values)` on numeric columns | `Type.Literal` or `Type.Union` of `Type.Literal` |
 | `json()` / `jsonb()` with no type arg | `Type.Record(Type.String(), Type.Unknown())` |
 | `jsonb<Record<string, unknown>>()` | `Type.Record(Type.String(), Type.Unknown())` |
 | `jsonb<{ featured: boolean }>()` (inline object type) | `Type.Object({ featured: Type.Boolean(), … })` |

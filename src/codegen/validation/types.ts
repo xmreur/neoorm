@@ -23,7 +23,7 @@ export type ValidationType =
 	| { kind: "array"; element: ValidationType }
 	| { kind: "object"; fields: ValidationField[] }
 	| { kind: "union"; variants: ValidationType[] }
-	| { kind: "literal"; value: string | number | boolean }
+	| { kind: "literal"; value: string | number | boolean | bigint }
 	| { kind: "tuple"; elements: ValidationType[] }
 	| { kind: "instance"; tsName: "Buffer" };
 

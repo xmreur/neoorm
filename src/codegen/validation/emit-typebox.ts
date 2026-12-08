@@ -9,7 +9,8 @@ import type {
 
 type RegisteredFormat = "uuid" | "email" | "url" | "date-time";
 
-function emitLiteral(value: string | number | boolean): string {
+function emitLiteral(value: string | number | boolean | bigint): string {
+	if (typeof value === "bigint") return `Type.Literal(${value}n)`;
 	return `Type.Literal(${JSON.stringify(value)})`;
 }
 

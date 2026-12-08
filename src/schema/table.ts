@@ -557,11 +557,18 @@ export function foreignKey<
 }
 
 function isColumnMap(value: unknown): value is Record<string, ColumnDef> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	// Extras (`foreignKey()`, indexes) are tagged with a string `kind`.
+	// A column literally named `kind` is a builder, not that tag.
+	if (!("kind" in value)) return true;
+	const tagged = value.kind;
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		!Array.isArray(value) &&
-		!("kind" in value)
+		typeof tagged === "object" &&
+		tagged !== null &&
+		"_meta" in tagged &&
+		"_type" in tagged
 	);
 }
 

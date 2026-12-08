@@ -138,6 +138,53 @@ describe("emitTypeboxTs", () => {
 		);
 	});
 
+	it("hoists text().in() as Type.Enum", () => {
+		const source = emitFromSchema(
+			defineSchema({
+				users: table({
+					id: id(),
+					type: text()
+						.notNull()
+						.in(["email_verification", "password_reset"]),
+				}),
+			}),
+		);
+
+		expect(source).toContain(
+			'export const UserTypeSchema = Type.Enum(["email_verification","password_reset"]);',
+		);
+		expect(source).toContain("type: UserTypeSchema");
+	});
+
+	it("prints numeric in(), between(), and nonNegative()", () => {
+		const source = emitFromSchema(
+			defineSchema({
+				items: table({
+					id: id(),
+					code: int().notNull().in([200, 404]),
+					amount: bigint().notNull().in([1n, 2n]),
+					price: decimal().in(["1.50", "2"]),
+					qty: int().notNull().nonNegative(),
+					priority: int().notNull().between(1, 5),
+				}),
+			}),
+		);
+
+		expect(source).toContain(
+			"code: Type.Union([Type.Literal(200), Type.Literal(404)])",
+		);
+		expect(source).toContain(
+			"amount: Type.Union([Type.Literal(1n), Type.Literal(2n)])",
+		);
+		expect(source).toContain(
+			'price: Type.Union([Type.Union([Type.Literal("1.50"), Type.Literal("2")]), Type.Null()])',
+		);
+		expect(source).toContain("qty: Type.Integer({ minimum: 0 })");
+		expect(source).toContain(
+			"priority: Type.Integer({ minimum: 1, maximum: 5 })",
+		);
+	});
+
 	it("maps string length, int min, bigint min, and Buffer custom", () => {
 		const source = emitFromSchema(
 			defineSchema({

@@ -43,10 +43,12 @@ export default defineConfig({
 Column helpers in [Schema DSL](schema.md#typed-constraint-helpers) flow directly into all three printers:
 
 - `.maxLength(n)`, `.minLength(n)`, `.notEmpty()` → string length rules
-- `.min(n)`, `.max(n)`, `.positive()` → numeric bounds
+- `.min(n)`, `.max(n)`, `.positive()`, `.nonNegative()`, `.between(min, max)` → numeric bounds
 - `.email()` / `.url()` (and columns named `email`, `*Email`, `url`, `*Url`) → email / URL string formats
 - `.notNull()`, `.default(...)`, `id()`, `serial()`, `timestamps()` → required vs optional fields on Create and Update schemas
 - `enumType([...])` → literal union / enum validators
+- `.in(values)` on `text` / `citext` → hoisted enum validator (same printers as `enumType()`)
+- `.in(values)` on numeric columns → literal or union of literals
 
 ## Combining multiple printers
 

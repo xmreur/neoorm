@@ -7,7 +7,8 @@ import type {
 	ValidationType,
 } from "./types.js";
 
-function emitLiteral(value: string | number | boolean): string {
+function emitLiteral(value: string | number | boolean | bigint): string {
+	if (typeof value === "bigint") return `z.literal(${value}n)`;
 	return `z.literal(${JSON.stringify(value)})`;
 }
 

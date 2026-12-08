@@ -103,8 +103,11 @@ Typed schema helpers map into Zod:
 | `email` / `*Email` column names, or `.email()` on `text` / `citext` | `z.email()` |
 | `url` / `*Url` column names, or `.url()` on `text` / `citext` | `z.url()` |
 | `.min()` / `.max()` / `.positive()` on int/serial/bigint | matching number/bigint checks |
+| `.nonNegative()` / `.between(min, max)` | same as `.min(0)` / `.min().max()` |
 | same helpers on `decimal()` | `z.string().refine(...)` |
 | `enumType([...])` | hoisted `z.enum` |
+| `.in(values)` on `text` / `citext` | hoisted `z.enum` |
+| `.in(values)` on numeric columns | `z.literal` or `z.union` of `z.literal` |
 | `json()` / `jsonb()` with no type arg | `z.record(z.string(), z.unknown())` |
 | `jsonb<Record<string, unknown>>()` | `z.record(z.string(), z.unknown())` |
 | `jsonb<{ featured: boolean }>()` (inline object type) | `z.object({ featured: z.boolean(), … })` |

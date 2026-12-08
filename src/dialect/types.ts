@@ -58,9 +58,15 @@ export type ManifestColumn = {
 	checkMin?: number | string;
 	checkMax?: number | string;
 	checkPositive?: boolean;
+	/** Require `col >= 0`. Stored for validation emit. Ignored by migration diffs. */
+	checkNonNegative?: boolean;
 	checkMinLength?: number;
 	checkMaxLength?: number;
 	checkNotEmpty?: boolean;
+	/** Allowed strings compiled to `CHECK (col IN (...))`. Stored for validation emit. Ignored by migration diffs. */
+	checkIn?: readonly string[];
+	/** Allowed numbers compiled to `CHECK (col IN (...))`. Stored for validation emit. Ignored by migration diffs. */
+	checkInNumber?: readonly (number | string)[];
 	/** Client-side email format for validation emit. Ignored by migration diffs. */
 	checkEmail?: boolean;
 	/** Client-side URL format for validation emit. Ignored by migration diffs. */

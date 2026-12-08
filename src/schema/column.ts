@@ -55,9 +55,15 @@ export type ColumnMeta = {
 	checkMin?: number | bigint | string | undefined;
 	checkMax?: number | bigint | string | undefined;
 	checkPositive?: boolean | undefined;
+	/** Require values >= 0 via CHECK. */
+	checkNonNegative?: boolean | undefined;
 	checkMinLength?: number | undefined;
 	checkMaxLength?: number | undefined;
 	checkNotEmpty?: boolean | undefined;
+	/** Allowed strings compiled to `CHECK (col IN (...))`. */
+	checkIn?: readonly string[] | undefined;
+	/** Allowed numbers compiled to `CHECK (col IN (...))`. */
+	checkInNumber?: readonly (number | bigint | string)[] | undefined;
 	/** Client-side email format (validation codegen). Not a SQL CHECK. */
 	checkEmail?: boolean | undefined;
 	/** Client-side URL format (validation codegen). Not a SQL CHECK. */
@@ -259,6 +265,10 @@ export type TextColumnBuilder<
 	email(): TextColumnBuilder<TValue, TMeta>;
 	/** Require a URL in generated validation schemas (not a SQL CHECK). */
 	url(): TextColumnBuilder<TValue, TMeta>;
+	/** Restrict values with `CHECK (col IN (...))`. Stays `text`/`citext`; does not follow enum mode. */
+	in(
+		values: readonly [string, ...string[]],
+	): TextColumnBuilder<TValue, TMeta>;
 };
 
 /** Numeric column builder with min/max/positive constraint helpers. */
@@ -319,6 +329,20 @@ export type NumericColumnBuilder<
 	max(n: number | bigint | string): NumericColumnBuilder<TValue, TMeta>;
 	/** Require values > 0 via CHECK. */
 	positive(): NumericColumnBuilder<TValue, TMeta>;
+	/** Require values >= 0 via CHECK. */
+	nonNegative(): NumericColumnBuilder<TValue, TMeta>;
+	/** Require min <= value <= max via CHECK. */
+	between(
+		min: number | bigint | string,
+		max: number | bigint | string,
+	): NumericColumnBuilder<TValue, TMeta>;
+	/** Restrict values with `CHECK (col IN (...))`. */
+	in(
+		values: readonly [
+			number | bigint | string,
+			...(number | bigint | string)[],
+		],
+	): NumericColumnBuilder<TValue, TMeta>;
 };
 
 export function createColumnBuilder<

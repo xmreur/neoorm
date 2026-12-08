@@ -5,6 +5,7 @@ import type {
 	ManifestTable,
 } from "../../dialect/types.js";
 import { getColumnType } from "../../plugins/registry.js";
+import { numericLiteralKey } from "../../schema/column-constraints.js";
 import { sanitizeTsIdentifier } from "../../utils/case.js";
 import {
 	modelTypeName,
@@ -113,6 +114,12 @@ function fieldConstraints(
 	if (col.checkPositive === true) {
 		constraints.positive = true;
 	}
+	if (col.checkNonNegative === true) {
+		const current = constraints.min;
+		if (current === undefined || !(Number(current) >= 0)) {
+			constraints.min = 0;
+		}
+	}
 	return Object.keys(constraints).length > 0 ? constraints : undefined;
 }
 
@@ -156,12 +163,93 @@ function withStringFormat(
 	return type;
 }
 
+function checkInEnum(
+	col: ManifestColumn,
+	type: ValidationType,
+): ValidationType {
+	if (type.kind !== "string") {
+		return type;
+	}
+	const values = col.checkIn;
+	if (!Array.isArray(values) || values.length === 0) {
+		return type;
+	}
+	const first = values[0];
+	if (typeof first !== "string") {
+		return type;
+	}
+	const rest = values.slice(1);
+	if (!rest.every((value) => typeof value === "string")) {
+		return type;
+	}
+	return { kind: "enum", values: [first, ...rest] };
+}
+
+function literalUnion(
+	values: readonly (string | number | bigint)[],
+): ValidationType | undefined {
+	const first = values[0];
+	if (first === undefined) return undefined;
+	if (values.length === 1) return { kind: "literal", value: first };
+	return {
+		kind: "union",
+		variants: values.map((value) => ({ kind: "literal", value })),
+	};
+}
+
+function numericInType(
+	col: ManifestColumn,
+	type: ValidationType,
+): ValidationType {
+	const raw = col.checkInNumber;
+	if (!Array.isArray(raw) || raw.length === 0) return type;
+	if (type.kind === "number") {
+		const literals: number[] = [];
+		for (const value of raw) {
+			if (typeof value !== "number" && typeof value !== "string")
+				return type;
+			const key = numericLiteralKey(value);
+			if (key === undefined) return type;
+			const asNumber = Number(key);
+			if (!Number.isFinite(asNumber)) return type;
+			literals.push(asNumber);
+		}
+		return literalUnion(literals) ?? type;
+	}
+	if (type.kind === "bigint") {
+		const literals: bigint[] = [];
+		for (const value of raw) {
+			if (typeof value !== "number" && typeof value !== "string")
+				return type;
+			const key = numericLiteralKey(value);
+			if (key === undefined || !/^-?\d+$/.test(key)) return type;
+			literals.push(BigInt(key));
+		}
+		return literalUnion(literals) ?? type;
+	}
+	if (type.kind === "string" && col.kind === "decimal") {
+		const literals: string[] = [];
+		for (const value of raw) {
+			if (typeof value !== "number" && typeof value !== "string")
+				return type;
+			const key = numericLiteralKey(value);
+			if (key === undefined) return type;
+			literals.push(key);
+		}
+		return literalUnion(literals) ?? type;
+	}
+	return type;
+}
+
 function resolveColumnType(
 	col: ManifestColumn,
 	manifest: Manifest,
 ): ValidationType {
 	if (col.validation !== undefined) {
-		return withStringFormat(col, col.validation);
+		return numericInType(
+			col,
+			checkInEnum(col, withStringFormat(col, col.validation)),
+		);
 	}
 	if (col.kind === "fk") {
 		const referenced = findFkReferencedColumn(col, manifest);
@@ -169,14 +257,17 @@ function resolveColumnType(
 			const type = getColumnType(referenced.kind)?.columnValidation?.(
 				referenced,
 			) ?? { kind: "unknown" };
-			return withStringFormat(referenced, type);
+			return numericInType(
+				col,
+				checkInEnum(col, withStringFormat(referenced, type)),
+			);
 		}
-		return { kind: "string" };
+		return numericInType(col, checkInEnum(col, { kind: "string" }));
 	}
 	const type = getColumnType(col.kind)?.columnValidation?.(col) ?? {
 		kind: "unknown",
 	};
-	return withStringFormat(col, type);
+	return numericInType(col, checkInEnum(col, withStringFormat(col, type)));
 }
 
 function toField(

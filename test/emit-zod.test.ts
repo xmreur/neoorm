@@ -119,6 +119,51 @@ describe("emitZodTs", () => {
 		);
 	});
 
+	it("hoists text().in() as z.enum without changing the column kind", () => {
+		const source = emitFromSchema(
+			defineSchema({
+				users: table({
+					id: id(),
+					type: text()
+						.notNull()
+						.in(["email_verification", "password_reset"]),
+				}),
+			}),
+		);
+
+		expect(source).toContain(
+			'export const UserTypeSchema = z.enum(["email_verification","password_reset"]);',
+		);
+		expect(source).toContain("type: UserTypeSchema");
+	});
+
+	it("prints numeric in(), between(), and nonNegative()", () => {
+		const source = emitFromSchema(
+			defineSchema({
+				items: table({
+					id: id(),
+					code: int().notNull().in([200, 404]),
+					amount: bigint().notNull().in([1n, 2n]),
+					price: decimal().in(["1.50", "2"]),
+					qty: int().notNull().nonNegative(),
+					priority: int().notNull().between(1, 5),
+				}),
+			}),
+		);
+
+		expect(source).toContain(
+			"code: z.union([z.literal(200), z.literal(404)])",
+		);
+		expect(source).toContain(
+			"amount: z.union([z.literal(1n), z.literal(2n)])",
+		);
+		expect(source).toContain(
+			'price: z.union([z.literal("1.50"), z.literal("2")]).nullable()',
+		);
+		expect(source).toContain("qty: z.number().int().min(0)");
+		expect(source).toContain("priority: z.number().int().min(1).max(5)");
+	});
+
 	it("maps string length, int min, bigint min, and Buffer custom", () => {
 		const source = emitFromSchema(
 			defineSchema({

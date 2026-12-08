@@ -12,7 +12,11 @@ import type {
 	ManifestTable,
 } from "../src/dialect/types.js";
 import {
+	bigint,
+	citext,
+	decimal,
 	defineSchema,
+	double,
 	enumType,
 	id,
 	int,
@@ -324,5 +328,396 @@ describe("column constraint helpers", () => {
 			checkUrl: true,
 		});
 		expect(columnsEqual(withoutHint, withHint)).toBe(true);
+	});
+
+	it("compiles text().in() to CHECK (col IN (...)) on every enum mode", () => {
+		const schema = defineSchema({
+			users: table({
+				id: id(),
+				type: text()
+					.notNull()
+					.in(["email_verification", "password_reset"]),
+			}),
+		});
+		const manifestResult = schemaToManifest(schema);
+		const users = manifestTable(manifestResult, "users");
+		const type = users.columns.find((column) => column.tsName === "type");
+		expect(type?.checkIn).toEqual(["email_verification", "password_reset"]);
+		expect(type?.checkExpression).toBe(
+			"\"type\" IN ('email_verification', 'password_reset')",
+		);
+		expect(type?.kind).toBe("text");
+		expect(
+			postgresDialect.emitCreateTable(users, {
+				manifest: manifestResult,
+			}),
+		).toContain(
+			"CHECK (\"type\" IN ('email_verification', 'password_reset'))",
+		);
+
+		const mapped = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: id(),
+					type: text()
+						.notNull()
+						.in(["email_verification", "password_reset"])
+						.map("token_type"),
+				}),
+			}),
+		);
+		expect(
+			manifestTable(mapped, "users").columns.find(
+				(column) => column.tsName === "type",
+			)?.checkExpression,
+		).toBe("\"token_type\" IN ('email_verification', 'password_reset')");
+
+		const cited = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: id(),
+					kind: citext().in(["a", "b"]),
+				}),
+			}),
+		);
+		const kind = manifestTable(cited, "users").columns.find(
+			(column) => column.tsName === "kind",
+		);
+		expect(kind?.kind).toBe("citext");
+		expect(kind?.checkExpression).toBe("\"kind\" IN ('a', 'b')");
+
+		const combined = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: id(),
+					type: text().notEmpty().in(["a", "b"]).check("type <> 'x'"),
+				}),
+			}),
+		);
+		expect(
+			manifestTable(combined, "users").columns.find(
+				(column) => column.tsName === "type",
+			)?.checkExpression,
+		).toBe(
+			"(char_length(\"type\") > 0 AND \"type\" IN ('a', 'b')) AND (type <> 'x')",
+		);
+
+		for (const enumMode of ["union", "native"] as const) {
+			const modeManifest = schemaToManifest(schema, undefined, {
+				enumMode,
+			});
+			const modeColumn = manifestTable(
+				modeManifest,
+				"users",
+			).columns.find((column) => column.tsName === "type");
+			expect(modeColumn?.kind).toBe("text");
+			expect(modeColumn?.checkExpression).toBe(
+				"\"type\" IN ('email_verification', 'password_reset')",
+			);
+			expect(modeManifest.enumTypes).toBeUndefined();
+		}
+
+		const mysql = schemaToManifest(schema, undefined, {
+			provider: "mysql",
+		});
+		expect(
+			manifestTable(mysql, "users").columns.find(
+				(column) => column.tsName === "type",
+			)?.checkExpression,
+		).toBe("`type` IN ('email_verification', 'password_reset')");
+
+		const quoted = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: id(),
+					name: text().in(["o'reilly"]),
+				}),
+			}),
+		);
+		expect(
+			manifestTable(quoted, "users").columns.find(
+				(column) => column.tsName === "name",
+			)?.checkExpression,
+		).toContain("'o''reilly'");
+
+		expect(
+			columnsEqual(
+				col("type", "type", {
+					kind: "text",
+					nullable: false,
+					checkExpression:
+						"\"type\" IN ('email_verification', 'password_reset')",
+				}),
+				col("type", "type", {
+					kind: "text",
+					nullable: false,
+					checkExpression:
+						"\"type\" IN ('email_verification', 'password_reset')",
+					checkIn: ["email_verification", "password_reset"],
+				}),
+			),
+		).toBe(true);
+	});
+
+	it("rejects empty, duplicate, and unlisted .in() defaults", () => {
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					users: table({
+						id: id(),
+						// @ts-expect-error -- in() requires at least one value
+						type: text().in([]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) requires at least one value/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					users: table({
+						id: id(),
+						type: text().in(["a", "a"]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) values must be unique/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					users: table({
+						id: id(),
+						type: text().default("nope").in(["a"]),
+					}),
+				}),
+			),
+		).toThrow(/is not listed in in\(\)/);
+
+		const kept = schemaToManifest(
+			defineSchema({
+				users: table({
+					id: id(),
+					type: text().default("a").in(["a"]),
+				}),
+			}),
+		);
+		const type = manifestTable(kept, "users").columns.find(
+			(column) => column.tsName === "type",
+		);
+		expect(type?.defaultValue).toBe("a");
+		expect(type?.checkExpression).toBe("\"type\" IN ('a')");
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					users: table({
+						id: id(),
+						// @ts-expect-error -- empty list is reported before the default
+						type: text().default("nope").in([]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) requires at least one value/);
+	});
+
+	it("compiles numeric in(), between(), and nonNegative()", () => {
+		const schema = defineSchema({
+			items: table({
+				id: id(),
+				code: int().notNull().in([200, 404, 500]),
+				amount: bigint().notNull().in([1n, 2n]),
+				price: decimal().in(["1.50", "2"]),
+				weight: double().in([1.5, 2]),
+				qty: int().notNull().nonNegative(),
+				priority: int().notNull().between(1, 5),
+			}),
+		});
+		const manifestResult = schemaToManifest(schema);
+		const items = manifestTable(manifestResult, "items");
+		const column = (name: string) =>
+			items.columns.find((entry) => entry.tsName === name);
+
+		expect(column("code")?.checkInNumber).toEqual([200, 404, 500]);
+		expect(column("code")?.checkExpression).toBe(
+			'"code" IN (200, 404, 500)',
+		);
+		expect(column("code")?.kind).toBe("int");
+		expect(
+			postgresDialect.emitCreateTable(items, {
+				manifest: manifestResult,
+			}),
+		).toContain('CHECK ("code" IN (200, 404, 500))');
+		expect(column("amount")?.checkInNumber).toEqual(["1", "2"]);
+		expect(column("amount")?.checkExpression).toBe('"amount" IN (1, 2)');
+		expect(column("price")?.checkExpression).toBe('"price" IN (1.50, 2)');
+		expect(column("weight")?.checkExpression).toBe('"weight" IN (1.5, 2)');
+		expect(column("qty")?.checkNonNegative).toBe(true);
+		expect(column("qty")?.checkExpression).toBe('"qty" >= 0');
+		expect(column("priority")?.checkMin).toBe(1);
+		expect(column("priority")?.checkMax).toBe(5);
+		expect(column("priority")?.checkExpression).toBe(
+			'"priority" >= 1 AND "priority" <= 5',
+		);
+
+		const mapped = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: id(),
+					code: int().notNull().in([200, 404]).map("status_code"),
+				}),
+			}),
+		);
+		expect(
+			manifestTable(mapped, "items").columns.find(
+				(entry) => entry.tsName === "code",
+			)?.checkExpression,
+		).toBe('"status_code" IN (200, 404)');
+
+		const mysql = schemaToManifest(schema, undefined, {
+			provider: "mysql",
+		});
+		expect(
+			manifestTable(mysql, "items").columns.find(
+				(entry) => entry.tsName === "code",
+			)?.checkExpression,
+		).toBe("`code` IN (200, 404, 500)");
+
+		const tightened = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: id(),
+					qty: int().notNull().nonNegative().min(2),
+				}),
+			}),
+		);
+		expect(
+			manifestTable(tightened, "items").columns.find(
+				(entry) => entry.tsName === "qty",
+			)?.checkExpression,
+		).toBe('"qty" >= 0 AND "qty" >= 2');
+
+		expect(
+			columnsEqual(
+				col("code", "code", {
+					kind: "int",
+					nullable: false,
+					checkExpression: '"code" IN (200, 404)',
+				}),
+				col("code", "code", {
+					kind: "int",
+					nullable: false,
+					checkExpression: '"code" IN (200, 404)',
+					checkInNumber: [200, 404],
+					checkNonNegative: true,
+				}),
+			),
+		).toBe(true);
+	});
+
+	it("rejects bad numeric in() lists and defaults", () => {
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						// @ts-expect-error -- in() requires at least one value
+						code: int().in([]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) requires at least one value/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						code: int().in([1, 1]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) values must be unique/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						code: int().in([1, "1"]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) values must be unique/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						code: int().in([1.5]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) values must be integers/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						code: int().in(["nope"]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) values must be numbers/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						code: int().default(9).in([1, 2]),
+					}),
+				}),
+			),
+		).toThrow(/is not listed in in\(\)/);
+
+		const kept = schemaToManifest(
+			defineSchema({
+				items: table({
+					id: id(),
+					code: int().default(1).in([1, 2]),
+				}),
+			}),
+		);
+		const code = manifestTable(kept, "items").columns.find(
+			(entry) => entry.tsName === "code",
+		);
+		expect(code?.defaultValue).toBe(1);
+		expect(code?.checkExpression).toBe('"code" IN (1, 2)');
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						priority: int().between(5, 1),
+					}),
+				}),
+			),
+		).toThrow(/min \(5\) cannot exceed max \(1\)/);
+
+		expect(() =>
+			schemaToManifest(
+				defineSchema({
+					items: table({
+						id: id(),
+						// @ts-expect-error -- empty list is reported before the default
+						code: int().default(9).in([]),
+					}),
+				}),
+			),
+		).toThrow(/in\(\) requires at least one value/);
 	});
 });
