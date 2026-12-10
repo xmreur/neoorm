@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0
+
+### Added
+
+- Multi-pool connection support across PostgreSQL, MySQL, MariaDB, and SQLite (`createNeoOrmClient` and `createNeoOrmClientFrom*`):
+  - **Primary + Read Replicas (`replicas`, `replicaRouting`)**: automatic read/write splitting with weighted `"round-robin"` (default) or `"random"` routing, automatic fallback to primary on transient connection/availability errors (`fallbackToPrimary`, `onFallback`), and `$primary()` / `$replica()` escape hatches. Writes, `$transaction`, and raw `db.sql`/`db.execute` default to primary.
+  - **Named Pools (`pools`)**: register additional pools sharing the compiled manifest and route explicitly via `db.$pool(name)` and `db.$pools()`.
+  - **Observability & lifecycle**: `QueryEvent.pool` tags `beforeQuery`/`afterQuery` hooks with the active pool name (`"primary"`, `"replica-0"`, named pool key) on multi-pool clients; `$connect()` verifies all configured pools and `$disconnect()` closes all client-owned pools via `Promise.allSettled`.
+
 ## 0.10.5
 
 ### Changed
