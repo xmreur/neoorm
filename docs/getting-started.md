@@ -186,3 +186,48 @@ const db = createNeoOrmClient(manifest, {
 ```
 
 For full `pg.Pool` control (custom host/user, event handlers), construct the pool yourself and pass it to `createNeoOrmClientFromPool`.
+
+## Multiple pools & read replicas
+
+Pass `replicas` for automatic read/write splitting and/or `pools` for named pools sharing the same compiled manifest:
+
+```ts
+import { createNeoOrmClient } from "neoorm";
+import { manifest } from "./neoorm/manifest";
+
+const db = createNeoOrmClient(manifest, {
+  connectionString: process.env.DATABASE_URL!,
+  replicas: [
+    { connectionString: process.env.REPLICA_1_URL!, weight: 2, name: "replica-eu" },
+    { connectionString: process.env.REPLICA_2_URL!, weight: 1, name: "replica-us" },
+  ],
+  replicaRouting: {
+    strategy: "round-robin", // or "random"
+    fallbackToPrimary: true, // retry once on primary on connection errors (default)
+    onFallback: ({ replicaName, error }) => {
+      console.warn(`Replica ${replicaName} failed, falling back to primary`, error);
+    },
+  },
+  pools: {
+    analytics: { connectionString: process.env.ANALYTICS_DATABASE_URL! },
+  },
+  afterQuery: (event) => {
+    // event.pool is "primary", "replica-eu", "analytics", etc.
+  },
+});
+
+// Reads route across replicas; writes and $transaction always use primary.
+const users = await db.users.findMany();
+await db.users.create({ data: { email: "a@example.com", name: "Alice" } });
+
+// Force primary for read-after-write consistency.
+const fresh = await db.$primary().users.findUnique({ where: { email: "a@example.com" } });
+
+// Explicitly run raw read SQL on a replica (db.sql defaults to primary).
+const stats = await db.$replica().sql`SELECT count(*) FROM users`;
+
+// Route to a named pool.
+const report = await db.$pool("analytics").users.count();
+```
+
+`createNeoOrmClientFromPool`, `createNeoOrmClientFromMysql`, `createNeoOrmClientFromMariadb`, and `createNeoOrmClientFromSqlite` also accept caller-owned `replicas`, `replicaRouting`, and `pools`. `$connect()` verifies every configured pool, and `$disconnect()` closes every pool created by `createNeoOrmClient` (leaving caller-owned pools open).

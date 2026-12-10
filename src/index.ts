@@ -74,6 +74,8 @@ export {
 export type {
 	DefaultRowPayloadMap,
 	DefaultWithMap,
+	ExistingPoolReplica,
+	NamedPoolTarget,
 	NeoOrmClient,
 	NeoOrmClientOptions,
 	NeoOrmPoolConfig,
@@ -82,6 +84,9 @@ export type {
 	QueryHooks,
 	QueryMethod,
 	QueryResultEvent,
+	ReplicaPoolTarget,
+	ReplicaRoutingOptions,
+	ReplicaRoutingStrategy,
 	SqliteClientOptions,
 	SqliteDatabaseLike,
 	TableRepository,

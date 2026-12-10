@@ -550,11 +550,30 @@ export type TypedNeoOrmClient<
 	}): Promise<Record<string, unknown>[]>;
 	$connect(): Promise<void>;
 	/**
-	 * Close the database connection this client created.
+	 * Close the database connection(s) this client created.
 	 * No-op for `createNeoOrmClientFromPool` and `createNeoOrmClientFromSqlite`
-	 * — the caller still owns the handle.
+	 * — the caller still owns the handle(s).
 	 */
 	$disconnect(): Promise<void>;
+	/**
+	 * Return a typed client handle pinned to the primary pool (bypassing read
+	 * replicas for read-after-write consistency). Inside `$transaction`, returns
+	 * the transaction client itself.
+	 */
+	$primary(): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>;
+	/**
+	 * Return a typed client handle whose reads — including raw `sql` and
+	 * `execute` — route through the configured read replicas (or primary if no
+	 * replicas are configured). Throws inside `$transaction`.
+	 */
+	$replica(): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>;
+	/**
+	 * Return a typed client handle bound to a named pool registered via
+	 * `options.pools`. Throws if the pool name is unknown or inside `$transaction`.
+	 */
+	$pool(name: string): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>;
+	/** List the names of all registered named pools. */
+	$pools(): readonly string[];
 	$transaction<T>(
 		fn: (
 			tx: TransactionClient<TTables, TIncludes, TRowPayloads>,

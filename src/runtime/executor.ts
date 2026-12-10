@@ -32,6 +32,8 @@ export type QueryEvent = {
 	params: unknown[];
 	method: QueryMethod;
 	inTransaction: boolean;
+	/** Pool label when running on a multi-pool client (e.g. `"primary"`, `"replica-0"`, `"analytics"`). */
+	pool?: string;
 };
 
 /** Fired after a data query succeeds or fails. */
@@ -69,6 +71,8 @@ export type Executor = {
 export type ExecutorOptions = {
 	/** @default true */
 	preparedStatements?: boolean;
+	/** Optional pool label attached to {@link QueryEvent.pool}. */
+	pool?: string;
 } & QueryHooks;
 
 function hasQueryHooks(hooks: QueryHooks | undefined): hooks is QueryHooks {
@@ -108,8 +112,10 @@ function wrapQueryMethods(
 	methods: Pick<Executor, "query" | "queryOne" | "execute">,
 	hooks: QueryHooks | undefined,
 	inTransaction: boolean,
+	pool?: string,
 ): Pick<Executor, "query" | "queryOne" | "execute"> {
 	if (!hasQueryHooks(hooks)) return methods;
+	const poolTag = pool !== undefined ? { pool } : {};
 
 	return {
 		async query<T = Record<string, unknown>>(
@@ -118,7 +124,13 @@ function wrapQueryMethods(
 		): Promise<T[]> {
 			return runWithQueryHooks(
 				hooks,
-				{ sql: text, params, method: "query", inTransaction },
+				{
+					sql: text,
+					params,
+					method: "query",
+					inTransaction,
+					...poolTag,
+				},
 				async () => {
 					const value = await methods.query<T>(text, params);
 					return { value, rowCount: value.length };
@@ -131,7 +143,13 @@ function wrapQueryMethods(
 		): Promise<T | null> {
 			return runWithQueryHooks(
 				hooks,
-				{ sql: text, params, method: "queryOne", inTransaction },
+				{
+					sql: text,
+					params,
+					method: "queryOne",
+					inTransaction,
+					...poolTag,
+				},
 				async () => {
 					const value = await methods.queryOne<T>(text, params);
 					return { value, rowCount: value === null ? 0 : 1 };
@@ -144,7 +162,13 @@ function wrapQueryMethods(
 		): Promise<ExecuteResult<T>> {
 			return runWithQueryHooks(
 				hooks,
-				{ sql: text, params, method: "execute", inTransaction },
+				{
+					sql: text,
+					params,
+					method: "execute",
+					inTransaction,
+					...poolTag,
+				},
 				async () => {
 					const value = await methods.execute<T>(text, params);
 					return { value, rowCount: value.rowCount };
@@ -207,6 +231,7 @@ function createQueryMethods(
 	hooks: QueryHooks | undefined,
 	inTransaction: boolean,
 	assertOpen?: () => void,
+	pool?: string,
 ): Pick<Executor, "query" | "queryOne" | "execute"> {
 	return wrapQueryMethods(
 		{
@@ -255,6 +280,7 @@ function createQueryMethods(
 		},
 		hooks,
 		inTransaction,
+		pool,
 	);
 }
 
@@ -264,7 +290,15 @@ export function createExecutor(
 ): Executor {
 	const usePrepared = options?.preparedStatements ?? true;
 	const hooks: QueryHooks | undefined = options;
-	const queryMethods = createQueryMethods(pool, usePrepared, hooks, false);
+	const poolName = options?.pool;
+	const queryMethods = createQueryMethods(
+		pool,
+		usePrepared,
+		hooks,
+		false,
+		undefined,
+		poolName,
+	);
 
 	return {
 		...queryMethods,
@@ -281,7 +315,12 @@ export function createExecutor(
 					savepointCounter: 0,
 					poisoned: false,
 				};
-				const tx = createClientExecutor(state, usePrepared, hooks);
+				const tx = createClientExecutor(
+					state,
+					usePrepared,
+					hooks,
+					poolName,
+				);
 				const result = await fn(tx);
 				assertSavepointStackOpen(state.poisoned);
 				await client.query("COMMIT");
@@ -300,6 +339,7 @@ function createClientExecutor(
 	state: TransactionState,
 	usePrepared: boolean,
 	hooks: QueryHooks | undefined,
+	pool?: string,
 ): Executor {
 	const { client } = state;
 	const queryMethods = createQueryMethods(
@@ -308,6 +348,7 @@ function createClientExecutor(
 		hooks,
 		true,
 		() => assertSavepointStackOpen(state.poisoned),
+		pool,
 	);
 
 	const executor: Executor = {
@@ -349,6 +390,7 @@ function createExecutorFromDriver(
 	driver: DatabaseClient,
 	inTransaction: boolean,
 	hooks: QueryHooks | undefined,
+	pool?: string,
 ): Executor {
 	const executor: Executor = {
 		inTransaction,
@@ -384,6 +426,7 @@ function createExecutorFromDriver(
 			},
 			hooks,
 			inTransaction,
+			pool,
 		),
 		async transaction<T>(
 			fn: (tx: Executor) => Promise<T>,
@@ -392,7 +435,7 @@ function createExecutorFromDriver(
 			return driver.transaction((txDriver) => {
 				const tx = inTransaction
 					? executor
-					: createExecutorFromDriver(txDriver, true, hooks);
+					: createExecutorFromDriver(txDriver, true, hooks, pool);
 				return fn(tx);
 			}, options);
 		},
@@ -411,5 +454,5 @@ export function createSqliteExecutor(
 	options?: ExecutorOptions,
 ): Executor {
 	const driver = isSqliteDatabaseLike(db) ? sqliteClient(db) : db;
-	return createExecutorFromDriver(driver, false, options);
+	return createExecutorFromDriver(driver, false, options, options?.pool);
 }

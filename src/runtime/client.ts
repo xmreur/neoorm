@@ -21,7 +21,11 @@ import type { TableDef } from "../schema/table.js";
 import { qualifyTableIdentifiers } from "../sql/qualify-tables.js";
 import { sqlFragment } from "../sql/template.js";
 import { loadDotEnvSync } from "../utils/dotenv.js";
-import type { SqliteClientOptions, SqliteDatabaseLike } from "./driver.js";
+import type {
+	DatabaseClient,
+	SqliteClientOptions,
+	SqliteDatabaseLike,
+} from "./driver.js";
 import { pgClient, sqliteClient } from "./driver.js";
 import { queryError, schemaError } from "./error-builders.js";
 import { QueryErrorCode, SchemaErrorCode } from "./error-codes.js";
@@ -39,6 +43,11 @@ import {
 	type MariadbPoolLike,
 	mariadbClient,
 } from "./mariadb-driver.js";
+import {
+	createReplicaReadExecutor,
+	type NamedReplicaExecutor,
+	type ReplicaRoutingOptions,
+} from "./multi-pool.js";
 import {
 	createMysqlPoolFromUrl,
 	MYSQL2_PEER_MISSING,
@@ -136,7 +145,79 @@ export type NeoOrmClientOptions = {
 	 * uses prepared `execute` only for singleton DML; reads use text `query`.
 	 */
 	pool?: NeoOrmPoolConfig;
+	/**
+	 * Read replica pool targets. When provided, read repository methods
+	 * (`findMany`, `findFirst`, `findUnique`, `findById`, `count`, `exists`,
+	 * `aggregate`, `groupBy`, `paginate`) automatically route across replicas
+	 * while writes, `$transaction`, and raw `sql`/`execute` stay on primary.
+	 */
+	replicas?: readonly ReplicaPoolTarget[];
+	/**
+	 * Replica selection strategy (`"round-robin"` or `"random"`) and automatic
+	 * fallback-to-primary behavior.
+	 */
+	replicaRouting?: ReplicaRoutingOptions;
+	/**
+	 * Additional named pools sharing the same compiled manifest, accessible via
+	 * `db.$pool(name)`.
+	 */
+	pools?: Record<string, NamedPoolTarget>;
 };
+
+/**
+ * Target configuration for a read replica pool passed to
+ * {@link NeoOrmClientOptions.replicas}.
+ */
+export type ReplicaPoolTarget =
+	| string
+	| {
+			/** Connection string (PostgreSQL / MySQL / MariaDB) or SQLite file path. */
+			connectionString?: string;
+			/** SQLite file path when provider is sqlite. */
+			databasePath?: string;
+			/** Existing SQLite handle when provider is sqlite (not closed by `$disconnect()`). */
+			db?: SqliteDatabaseLike;
+			/** Pool sizing/timeout overrides (merged on top of primary `pool` defaults). */
+			pool?: NeoOrmPoolConfig;
+			/** Positive integer relative weight for routing. @default 1 */
+			weight?: number;
+			/** Optional label surfaced in `QueryEvent.pool`. @default "replica-<index>" */
+			name?: string;
+	  };
+
+/**
+ * Target configuration for a named pool passed to
+ * {@link NeoOrmClientOptions.pools}.
+ */
+export type NamedPoolTarget =
+	| string
+	| {
+			/** Connection string (PostgreSQL / MySQL / MariaDB) or SQLite file path. */
+			connectionString?: string;
+			/** SQLite file path when provider is sqlite. */
+			databasePath?: string;
+			/** Existing SQLite handle when provider is sqlite (not closed by `$disconnect()`). */
+			db?: SqliteDatabaseLike;
+			/** Pool sizing/timeout overrides (merged on top of primary `pool` defaults). */
+			pool?: NeoOrmPoolConfig;
+			/** Optional PostgreSQL schema override for this named pool. */
+			schema?: string;
+	  };
+
+/**
+ * Caller-owned replica pool entry for `createNeoOrmClientFromPool`,
+ * `createNeoOrmClientFromMysql`, `createNeoOrmClientFromMariadb`, and
+ * `createNeoOrmClientFromSqlite`.
+ */
+export type ExistingPoolReplica<TPool> =
+	| TPool
+	| {
+			pool: TPool;
+			/** Positive integer relative weight for routing. @default 1 */
+			weight?: number;
+			/** Optional label surfaced in `QueryEvent.pool`. @default "replica-<index>" */
+			name?: string;
+	  };
 
 /**
  * Pool settings for {@link NeoOrmClientOptions.pool}.
@@ -177,15 +258,55 @@ function pickExecutorOptions(
 				"preparedStatements" | "beforeQuery" | "afterQuery"
 		  >
 		| undefined,
+	poolName?: string,
 ): ExecutorOptions | undefined {
-	if (!options) return undefined;
+	if (!options && poolName === undefined) return undefined;
 	const next: ExecutorOptions = {};
-	if (options.preparedStatements !== undefined) {
+	if (options?.preparedStatements !== undefined) {
 		next.preparedStatements = options.preparedStatements;
 	}
-	if (options.beforeQuery) next.beforeQuery = options.beforeQuery;
-	if (options.afterQuery) next.afterQuery = options.afterQuery;
+	if (options?.beforeQuery) next.beforeQuery = options.beforeQuery;
+	if (options?.afterQuery) next.afterQuery = options.afterQuery;
+	if (poolName !== undefined) next.pool = poolName;
 	return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function isWrappedPoolReplica<TPool>(
+	entry: ExistingPoolReplica<TPool>,
+): entry is { pool: TPool; weight?: number; name?: string } {
+	return (
+		typeof entry === "object" &&
+		entry !== null &&
+		"pool" in (entry as Record<string, unknown>) &&
+		(entry as { pool?: unknown }).pool !== undefined
+	);
+}
+
+function hasMultiPoolConfig(options?: {
+	replicas?: readonly unknown[];
+	pools?: Record<string, unknown>;
+}): boolean {
+	return (
+		(options?.replicas !== undefined && options.replicas.length > 0) ||
+		(options?.pools !== undefined && Object.keys(options.pools).length > 0)
+	);
+}
+
+async function runAllCleanups(
+	cleanups: readonly (() => Promise<void>)[],
+): Promise<void> {
+	if (cleanups.length === 0) return;
+	const results = await Promise.allSettled(cleanups.map((fn) => fn()));
+	const errors = results
+		.filter((r): r is PromiseRejectedResult => r.status === "rejected")
+		.map((r) => r.reason as unknown);
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) {
+		throw new AggregateError(
+			errors,
+			`Failed to close ${errors.length} database pools`,
+		);
+	}
 }
 
 function toPgPoolConfig(
@@ -370,46 +491,63 @@ export interface NeoOrmClient {
 }
 
 function createTableRepository(
-	executor: Executor,
+	readExecutor: Executor,
+	writeExecutor: Executor,
 	runtime: QueryRuntime,
 	accessor: string,
 ): TableRepository {
 	const _table = requireTable(runtime.manifest, accessor, "select");
 
 	return {
-		findMany: (args) => findMany(executor, runtime, accessor, args),
-		findFirst: (args) => findFirst(executor, runtime, accessor, args),
-		findUnique: (args) => findUnique(executor, runtime, accessor, args),
-		findById: (id, args) => findById(executor, runtime, accessor, id, args),
-		create: (args) => createRecord(executor, runtime, accessor, args),
+		findMany: (args) => findMany(readExecutor, runtime, accessor, args),
+		findFirst: (args) => findFirst(readExecutor, runtime, accessor, args),
+		findUnique: (args) => findUnique(readExecutor, runtime, accessor, args),
+		findById: (id, args) =>
+			findById(readExecutor, runtime, accessor, id, args),
+		create: (args) => createRecord(writeExecutor, runtime, accessor, args),
 		createMany: (args) =>
-			createManyRecords(executor, runtime, accessor, args),
+			createManyRecords(writeExecutor, runtime, accessor, args),
 		createManyAndReturn: (args) =>
-			createManyAndReturnRecords(executor, runtime, accessor, args),
-		upsert: (args) => upsertRecord(executor, runtime, accessor, args),
+			createManyAndReturnRecords(writeExecutor, runtime, accessor, args),
+		upsert: (args) => upsertRecord(writeExecutor, runtime, accessor, args),
 		findOrCreate: (args) =>
-			findOrCreateRecord(executor, runtime, accessor, args),
-		update: (args) => updateRecord(executor, runtime, accessor, args),
+			findOrCreateRecord(writeExecutor, runtime, accessor, args),
+		update: (args) => updateRecord(writeExecutor, runtime, accessor, args),
 		updateMany: (args) =>
-			updateManyRecords(executor, runtime, accessor, args),
+			updateManyRecords(writeExecutor, runtime, accessor, args),
 		updateManyAndReturn: (args) =>
-			updateManyAndReturnRecords(executor, runtime, accessor, args),
+			updateManyAndReturnRecords(writeExecutor, runtime, accessor, args),
 		updateById: (id, args) =>
-			updateById(executor, runtime, accessor, id, args),
-		delete: (args) => deleteRecord(executor, runtime, accessor, args),
+			updateById(writeExecutor, runtime, accessor, id, args),
+		delete: (args) => deleteRecord(writeExecutor, runtime, accessor, args),
 		deleteMany: (args) =>
-			deleteManyRecords(executor, runtime, accessor, args),
+			deleteManyRecords(writeExecutor, runtime, accessor, args),
 		deleteManyAndReturn: (args) =>
-			deleteManyAndReturnRecords(executor, runtime, accessor, args),
-		count: (args) => countRecords(executor, runtime, accessor, args),
-		exists: (args) => existsRecords(executor, runtime, accessor, args),
+			deleteManyAndReturnRecords(writeExecutor, runtime, accessor, args),
+		count: (args) => countRecords(readExecutor, runtime, accessor, args),
+		exists: (args) => existsRecords(readExecutor, runtime, accessor, args),
 		aggregate: (args) =>
-			aggregateRecords(executor, runtime, accessor, args),
-		groupBy: (args) => groupByRecords(executor, runtime, accessor, args),
-		deleteById: (id) => deleteById(executor, runtime, accessor, id),
-		paginate: (args) => paginateRecords(executor, runtime, accessor, args),
+			aggregateRecords(readExecutor, runtime, accessor, args),
+		groupBy: (args) =>
+			groupByRecords(readExecutor, runtime, accessor, args),
+		deleteById: (id) => deleteById(writeExecutor, runtime, accessor, id),
+		paginate: (args) =>
+			paginateRecords(readExecutor, runtime, accessor, args),
 	};
 }
+
+type PoolBundle = {
+	executor: Executor;
+	runtime: QueryRuntime;
+};
+
+type BuildClientOptions = {
+	transactional?: boolean;
+	readExecutor?: Executor;
+	namedPools?: ReadonlyMap<string, PoolBundle>;
+	allDrivers?: readonly { name: string; driver: DatabaseClient }[];
+	rawOnReadExecutor?: boolean;
+};
 
 function buildClient<
 	TTables extends Record<string, TableDef>,
@@ -425,9 +563,19 @@ function buildClient<
 	executor: Executor,
 	runtime: QueryRuntime,
 	disconnect: () => Promise<void>,
-	options?: { transactional?: boolean },
+	options?: BuildClientOptions,
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	const transactional = options?.transactional ?? false;
+	const writeExecutor = executor;
+	const readExecutor = transactional
+		? executor
+		: (options?.readExecutor ?? executor);
+	const rawExecutor = options?.rawOnReadExecutor
+		? readExecutor
+		: writeExecutor;
+	const namedPools = options?.namedPools;
+	const allDrivers = options?.allDrivers;
+
 	const tableSqlNames = new Set(
 		Object.values(runtime.manifest.tables).map((table) => table.sqlName),
 	);
@@ -447,6 +595,18 @@ function buildClient<
 		});
 	};
 
+	let primaryClientCache:
+		| TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>
+		| undefined;
+	let replicaClientCache:
+		| TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>
+		| undefined;
+	const namedClientCache = new Map<
+		string,
+		TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>
+	>();
+	const poolNamesList = Object.freeze([...(namedPools?.keys() ?? [])]);
+
 	const client = {
 		sql<T = Record<string, unknown>>(
 			strings: TemplateStringsArray,
@@ -454,7 +614,7 @@ function buildClient<
 		): Promise<T[]> {
 			const { text, params } = compileQuery(strings, values);
 			return runQuery<T>(
-				executor,
+				rawExecutor,
 				runtime,
 				{ operation: "raw" },
 				rewriteRawSql(text),
@@ -475,7 +635,7 @@ function buildClient<
 
 		execute(query: { text: string; params: unknown[] }) {
 			return runQuery(
-				executor,
+				rawExecutor,
 				runtime,
 				{ operation: "raw" },
 				rewriteRawSql(query.text),
@@ -492,22 +652,33 @@ function buildClient<
 					);
 				}
 			: async () => {
-					if (!runtime.driver) return;
-					try {
-						await runtime.driver.query("SELECT 1");
-					} catch (err) {
-						throw queryError(
-							QueryErrorCode.connection_error,
-							"Failed to connect to the database",
-							{
-								operation: "raw",
-								phase: "runtime",
-								sql: "SELECT 1",
-							},
-							undefined,
-							err,
-						);
-					}
+					const drivers =
+						allDrivers && allDrivers.length > 0
+							? allDrivers
+							: runtime.driver
+								? [{ name: "primary", driver: runtime.driver }]
+								: [];
+					await Promise.all(
+						drivers.map(async ({ name, driver }) => {
+							try {
+								await driver.query("SELECT 1");
+							} catch (err) {
+								throw queryError(
+									QueryErrorCode.connection_error,
+									drivers.length > 1
+										? `Failed to connect to database pool "${name}"`
+										: "Failed to connect to the database",
+									{
+										operation: "raw",
+										phase: "runtime",
+										sql: "SELECT 1",
+									},
+									undefined,
+									err,
+								);
+							}
+						}),
+					);
 				},
 
 		$disconnect: transactional
@@ -519,6 +690,84 @@ function buildClient<
 					);
 				}
 			: disconnect,
+
+		$primary() {
+			if (transactional) return client;
+			if (!primaryClientCache) {
+				primaryClientCache = buildClient<
+					TTables,
+					TIncludes,
+					TRowPayloads
+				>(writeExecutor, runtime, disconnect, {
+					...(namedPools ? { namedPools } : {}),
+					...(allDrivers ? { allDrivers } : {}),
+				});
+			}
+			return primaryClientCache;
+		},
+
+		$replica() {
+			if (transactional) {
+				throw queryError(
+					QueryErrorCode.invalid_args,
+					"Cannot route to a replica inside a transaction",
+					{ operation: "raw", phase: "runtime" },
+				);
+			}
+			if (!replicaClientCache) {
+				replicaClientCache = buildClient<
+					TTables,
+					TIncludes,
+					TRowPayloads
+				>(writeExecutor, runtime, disconnect, {
+					readExecutor,
+					rawOnReadExecutor: true,
+					...(namedPools ? { namedPools } : {}),
+					...(allDrivers ? { allDrivers } : {}),
+				});
+			}
+			return replicaClientCache;
+		},
+
+		$pool(name: string) {
+			if (transactional) {
+				throw queryError(
+					QueryErrorCode.invalid_args,
+					"Cannot switch pools inside a transaction",
+					{ operation: "raw", phase: "runtime" },
+				);
+			}
+			const bundle = namedPools?.get(name);
+			if (!bundle) {
+				const available =
+					poolNamesList.length > 0
+						? `Available pools: ${poolNamesList.join(", ")}`
+						: "No named pools are configured";
+				throw queryError(
+					QueryErrorCode.invalid_args,
+					`Unknown pool "${name}". ${available}`,
+					{ operation: "raw", phase: "runtime" },
+				);
+			}
+			let cached = namedClientCache.get(name);
+			if (!cached) {
+				cached = buildClient<TTables, TIncludes, TRowPayloads>(
+					bundle.executor,
+					bundle.runtime,
+					disconnect,
+					{
+						...(namedPools ? { namedPools } : {}),
+						...(allDrivers ? { allDrivers } : {}),
+					},
+				);
+				namedClientCache.set(name, cached);
+			}
+			return cached;
+		},
+
+		$pools() {
+			return poolNamesList;
+		},
 
 		$transaction<T>(
 			fnOrSteps:
@@ -561,13 +810,18 @@ function buildClient<
 				return results as T;
 			};
 
-			return executor.transaction(runWithExecutor, txOptions);
+			return writeExecutor.transaction(runWithExecutor, txOptions);
 		},
 	} as TypedNeoOrmClient<TTables, TIncludes, TRowPayloads>;
 
 	for (const accessor of Object.keys(runtime.manifest.tables)) {
 		(client as Record<string, TableRepository>)[accessor] =
-			createTableRepository(executor, runtime, accessor);
+			createTableRepository(
+				readExecutor,
+				writeExecutor,
+				runtime,
+				accessor,
+			);
 	}
 
 	return client;
@@ -610,35 +864,139 @@ export function createNeoOrmClient<
 		options.db !== undefined ||
 		options.databasePath !== undefined
 	) {
-		const sqliteOptions: Pick<
-			NeoOrmClientOptions,
-			"migrationsDir" | "sqlite" | "beforeQuery" | "afterQuery"
-		> = {
+		const multi = hasMultiPoolConfig(options);
+		const cleanups: (() => Promise<void>)[] = [];
+		const allDrivers: { name: string; driver: DatabaseClient }[] = [];
+
+		const primaryDb =
+			options.db ??
+			openSqliteDatabase(
+				resolveSqliteDatabasePath(
+					options.databasePath,
+					manifest.sqlitePath,
+				),
+			);
+		const ownsPrimary = options.db === undefined;
+		const primaryDriver = sqliteClient(primaryDb, options.sqlite);
+		allDrivers.push({ name: "primary", driver: primaryDriver });
+		if (ownsPrimary) {
+			cleanups.push(async () => {
+				await primaryDriver.close();
+			});
+		}
+
+		const appliedManifest = applySchemaToManifest(manifest, undefined);
+		const tableIndex = buildManifestIndex(appliedManifest, sqliteDialect);
+		const runtime: QueryRuntime = {
+			manifest: appliedManifest,
+			tableIndex,
+			driver: primaryDriver,
+			dialect: sqliteDialect,
 			...(options.migrationsDir !== undefined
 				? { migrationsDir: options.migrationsDir }
 				: {}),
-			...(options.sqlite !== undefined ? { sqlite: options.sqlite } : {}),
-			...(options.beforeQuery !== undefined
-				? { beforeQuery: options.beforeQuery }
-				: {}),
-			...(options.afterQuery !== undefined
-				? { afterQuery: options.afterQuery }
-				: {}),
 		};
-		if (options.db !== undefined) {
-			return createNeoOrmClientFromSqlite(
-				manifest,
-				options.db,
-				sqliteOptions,
-			);
-		}
-		const db = openSqliteDatabase(
-			resolveSqliteDatabasePath(
-				options.databasePath,
-				manifest.sqlitePath,
-			),
+		const primaryExecutor = createSqliteExecutor(
+			primaryDriver,
+			pickExecutorOptions(options, multi ? "primary" : undefined),
 		);
-		return createNeoOrmSqliteClient(manifest, db, sqliteOptions, true);
+
+		const replicaExecutors: NamedReplicaExecutor[] = [];
+		for (const [idx, target] of (options.replicas ?? []).entries()) {
+			const name =
+				typeof target === "string"
+					? `replica-${idx}`
+					: (target.name ?? `replica-${idx}`);
+			const weight =
+				typeof target === "string" ? undefined : target.weight;
+			const targetDb =
+				typeof target !== "string" && target.db !== undefined
+					? target.db
+					: openSqliteDatabase(
+							typeof target === "string"
+								? target
+								: (target.databasePath ??
+										target.connectionString ??
+										":memory:"),
+						);
+			const ownsTarget =
+				typeof target === "string" || target.db === undefined;
+			const driver = sqliteClient(targetDb, options.sqlite);
+			allDrivers.push({ name, driver });
+			if (ownsTarget) {
+				cleanups.push(async () => {
+					await driver.close();
+				});
+			}
+			replicaExecutors.push({
+				name,
+				executor: createSqliteExecutor(
+					driver,
+					pickExecutorOptions(options, name),
+				),
+				...(weight !== undefined ? { weight } : {}),
+			});
+		}
+
+		const namedPools = new Map<string, PoolBundle>();
+		for (const [poolName, target] of Object.entries(options.pools ?? {})) {
+			const targetDb =
+				typeof target !== "string" && target.db !== undefined
+					? target.db
+					: openSqliteDatabase(
+							typeof target === "string"
+								? target
+								: (target.databasePath ??
+										target.connectionString ??
+										":memory:"),
+						);
+			const ownsTarget =
+				typeof target === "string" || target.db === undefined;
+			const driver = sqliteClient(targetDb, options.sqlite);
+			allDrivers.push({ name: poolName, driver });
+			if (ownsTarget) {
+				cleanups.push(async () => {
+					await driver.close();
+				});
+			}
+			namedPools.set(poolName, {
+				executor: createSqliteExecutor(
+					driver,
+					pickExecutorOptions(options, poolName),
+				),
+				runtime: {
+					manifest: appliedManifest,
+					tableIndex,
+					driver,
+					dialect: sqliteDialect,
+					...(options.migrationsDir !== undefined
+						? { migrationsDir: options.migrationsDir }
+						: {}),
+				},
+			});
+		}
+
+		const readExecutor =
+			replicaExecutors.length > 0
+				? createReplicaReadExecutor(
+						primaryExecutor,
+						replicaExecutors,
+						options.replicaRouting,
+					)
+				: primaryExecutor;
+
+		return buildClient<TTables, TIncludes, TRowPayloads>(
+			primaryExecutor,
+			runtime,
+			cleanups.length > 0
+				? () => runAllCleanups(cleanups)
+				: noopDisconnect,
+			{
+				readExecutor,
+				...(namedPools.size > 0 ? { namedPools } : {}),
+				...(multi ? { allDrivers } : {}),
+			},
+		);
 	}
 
 	if (
@@ -655,19 +1013,87 @@ export function createNeoOrmClient<
 				"MYSQL_URL or DATABASE_URL is required for MySQL",
 			);
 		}
-		let pool: MysqlPoolLike;
-		try {
-			pool = createMysqlPoolFromUrl(url, options.pool);
-		} catch (err) {
-			if (err instanceof Error && err.message === MYSQL2_PEER_MISSING) {
+		const openMysqlPool = (
+			targetUrl: string,
+			poolCfg?: NeoOrmPoolConfig,
+		): MysqlPoolLike => {
+			try {
+				return createMysqlPoolFromUrl(targetUrl, poolCfg);
+			} catch (err) {
+				if (
+					err instanceof Error &&
+					err.message === MYSQL2_PEER_MISSING
+				) {
+					throw schemaError(
+						SchemaErrorCode.invalid_config,
+						MYSQL2_PEER_MISSING,
+					);
+				}
+				throw err;
+			}
+		};
+		const pool = openMysqlPool(url, options.pool);
+		const replicas: ExistingPoolReplica<MysqlPoolLike>[] = (
+			options.replicas ?? []
+		).map((target, idx) => {
+			const targetUrl =
+				typeof target === "string" ? target : target.connectionString;
+			if (!targetUrl) {
 				throw schemaError(
 					SchemaErrorCode.invalid_config,
-					MYSQL2_PEER_MISSING,
+					`MySQL replica ${idx} requires connectionString`,
 				);
 			}
-			throw err;
+			const replicaPool = openMysqlPool(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			});
+			return {
+				pool: replicaPool,
+				...(typeof target !== "string" && target.weight !== undefined
+					? { weight: target.weight }
+					: {}),
+				...(typeof target !== "string" && target.name !== undefined
+					? { name: target.name }
+					: {}),
+			};
+		});
+		const pools: Record<string, MysqlPoolLike> = {};
+		for (const [poolName, target] of Object.entries(options.pools ?? {})) {
+			const targetUrl =
+				typeof target === "string" ? target : target.connectionString;
+			if (!targetUrl) {
+				throw schemaError(
+					SchemaErrorCode.invalid_config,
+					`MySQL named pool "${poolName}" requires connectionString`,
+				);
+			}
+			pools[poolName] = openMysqlPool(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			});
 		}
-		return createNeoOrmMysqlClient(manifest, pool, options, true);
+		return createNeoOrmMysqlClient(
+			manifest,
+			pool,
+			{
+				...(options.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+				...(options.beforeQuery !== undefined
+					? { beforeQuery: options.beforeQuery }
+					: {}),
+				...(options.afterQuery !== undefined
+					? { afterQuery: options.afterQuery }
+					: {}),
+				...(options.replicaRouting !== undefined
+					? { replicaRouting: options.replicaRouting }
+					: {}),
+				...(replicas.length > 0 ? { replicas } : {}),
+				...(Object.keys(pools).length > 0 ? { pools } : {}),
+			},
+			true,
+		);
 	}
 
 	if (
@@ -684,19 +1110,87 @@ export function createNeoOrmClient<
 				"MARIADB_URL or DATABASE_URL is required for MariaDB",
 			);
 		}
-		let pool: MariadbPoolLike;
-		try {
-			pool = createMariadbPoolFromUrl(url, options.pool);
-		} catch (err) {
-			if (err instanceof Error && err.message === MARIADB_PEER_MISSING) {
+		const openMariadbPool = (
+			targetUrl: string,
+			poolCfg?: NeoOrmPoolConfig,
+		): MariadbPoolLike => {
+			try {
+				return createMariadbPoolFromUrl(targetUrl, poolCfg);
+			} catch (err) {
+				if (
+					err instanceof Error &&
+					err.message === MARIADB_PEER_MISSING
+				) {
+					throw schemaError(
+						SchemaErrorCode.invalid_config,
+						MARIADB_PEER_MISSING,
+					);
+				}
+				throw err;
+			}
+		};
+		const pool = openMariadbPool(url, options.pool);
+		const replicas: ExistingPoolReplica<MariadbPoolLike>[] = (
+			options.replicas ?? []
+		).map((target, idx) => {
+			const targetUrl =
+				typeof target === "string" ? target : target.connectionString;
+			if (!targetUrl) {
 				throw schemaError(
 					SchemaErrorCode.invalid_config,
-					MARIADB_PEER_MISSING,
+					`MariaDB replica ${idx} requires connectionString`,
 				);
 			}
-			throw err;
+			const replicaPool = openMariadbPool(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			});
+			return {
+				pool: replicaPool,
+				...(typeof target !== "string" && target.weight !== undefined
+					? { weight: target.weight }
+					: {}),
+				...(typeof target !== "string" && target.name !== undefined
+					? { name: target.name }
+					: {}),
+			};
+		});
+		const pools: Record<string, MariadbPoolLike> = {};
+		for (const [poolName, target] of Object.entries(options.pools ?? {})) {
+			const targetUrl =
+				typeof target === "string" ? target : target.connectionString;
+			if (!targetUrl) {
+				throw schemaError(
+					SchemaErrorCode.invalid_config,
+					`MariaDB named pool "${poolName}" requires connectionString`,
+				);
+			}
+			pools[poolName] = openMariadbPool(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			});
 		}
-		return createNeoOrmMariadbClient(manifest, pool, options, true);
+		return createNeoOrmMariadbClient(
+			manifest,
+			pool,
+			{
+				...(options.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+				...(options.beforeQuery !== undefined
+					? { beforeQuery: options.beforeQuery }
+					: {}),
+				...(options.afterQuery !== undefined
+					? { afterQuery: options.afterQuery }
+					: {}),
+				...(options.replicaRouting !== undefined
+					? { replicaRouting: options.replicaRouting }
+					: {}),
+				...(replicas.length > 0 ? { replicas } : {}),
+				...(Object.keys(pools).length > 0 ? { pools } : {}),
+			},
+			true,
+		);
 	}
 
 	const url = options.connectionString ?? process.env.DATABASE_URL;
@@ -707,26 +1201,132 @@ export function createNeoOrmClient<
 		);
 	}
 
+	const multi = hasMultiPoolConfig(options);
+	const cleanups: (() => Promise<void>)[] = [];
+	const allDrivers: { name: string; driver: DatabaseClient }[] = [];
+
 	const pool = new Pool(toPgPoolConfig(url, options.pool));
+	cleanups.push(async () => {
+		await pool.end();
+	});
 	const schema = resolvePgSchemaName(options.schema);
-	const executor = createExecutor(pool, pickExecutorOptions(options));
+	const primaryExecutor = createExecutor(
+		pool,
+		pickExecutorOptions(options, multi ? "primary" : undefined),
+	);
 	const appliedManifest = applySchemaToManifest(manifest, schema);
+	const primaryDriver = pgClient(pool);
+	allDrivers.push({ name: "primary", driver: primaryDriver });
 	const runtime: QueryRuntime = {
 		manifest: appliedManifest,
 		tableIndex: buildManifestIndex(appliedManifest, postgresDialect),
 		schema,
-		driver: pgClient(pool),
+		driver: primaryDriver,
 		dialect: postgresDialect,
 		...(options.migrationsDir !== undefined
 			? { migrationsDir: options.migrationsDir }
 			: {}),
 	};
 
+	const replicaExecutors: NamedReplicaExecutor[] = [];
+	for (const [idx, target] of (options.replicas ?? []).entries()) {
+		const targetUrl =
+			typeof target === "string" ? target : target.connectionString;
+		if (!targetUrl) {
+			throw schemaError(
+				SchemaErrorCode.invalid_config,
+				`PostgreSQL replica ${idx} requires connectionString`,
+			);
+		}
+		const name =
+			typeof target === "string"
+				? `replica-${idx}`
+				: (target.name ?? `replica-${idx}`);
+		const weight = typeof target === "string" ? undefined : target.weight;
+		const replicaPool = new Pool(
+			toPgPoolConfig(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			}),
+		);
+		cleanups.push(async () => {
+			await replicaPool.end();
+		});
+		allDrivers.push({ name, driver: pgClient(replicaPool) });
+		replicaExecutors.push({
+			name,
+			executor: createExecutor(
+				replicaPool,
+				pickExecutorOptions(options, name),
+			),
+			...(weight !== undefined ? { weight } : {}),
+		});
+	}
+
+	const namedPools = new Map<string, PoolBundle>();
+	for (const [poolName, target] of Object.entries(options.pools ?? {})) {
+		const targetUrl =
+			typeof target === "string" ? target : target.connectionString;
+		if (!targetUrl) {
+			throw schemaError(
+				SchemaErrorCode.invalid_config,
+				`PostgreSQL named pool "${poolName}" requires connectionString`,
+			);
+		}
+		const namedSchema =
+			typeof target !== "string" && target.schema !== undefined
+				? resolvePgSchemaName(target.schema)
+				: schema;
+		const namedManifest =
+			namedSchema === schema
+				? appliedManifest
+				: applySchemaToManifest(manifest, namedSchema);
+		const namedPool = new Pool(
+			toPgPoolConfig(targetUrl, {
+				...options.pool,
+				...(typeof target === "string" ? {} : target.pool),
+			}),
+		);
+		cleanups.push(async () => {
+			await namedPool.end();
+		});
+		const driver = pgClient(namedPool);
+		allDrivers.push({ name: poolName, driver });
+		namedPools.set(poolName, {
+			executor: createExecutor(
+				namedPool,
+				pickExecutorOptions(options, poolName),
+			),
+			runtime: {
+				manifest: namedManifest,
+				tableIndex: buildManifestIndex(namedManifest, postgresDialect),
+				schema: namedSchema,
+				driver,
+				dialect: postgresDialect,
+				...(options.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+			},
+		});
+	}
+
+	const readExecutor =
+		replicaExecutors.length > 0
+			? createReplicaReadExecutor(
+					primaryExecutor,
+					replicaExecutors,
+					options.replicaRouting,
+				)
+			: primaryExecutor;
+
 	return buildClient<TTables, TIncludes, TRowPayloads>(
-		executor,
+		primaryExecutor,
 		runtime,
-		async () => {
-			await pool.end();
+		() => runAllCleanups(cleanups),
+		{
+			readExecutor,
+			...(namedPools.size > 0 ? { namedPools } : {}),
+			...(multi ? { allDrivers } : {}),
 		},
 	);
 }
@@ -738,8 +1338,8 @@ async function noopDisconnect(): Promise<void> {
 /**
  * Create a typed NeoOrm client from an existing `pg` connection pool.
  *
- * `$disconnect()` does not call `pool.end()`. The caller owns the pool and
- * must close it.
+ * `$disconnect()` does not call `pool.end()`. The caller owns the pool(s) and
+ * must close them.
  *
  * @param manifest - Manifest emitted by `neoorm generate`.
  * @param pool - Node `pg` Pool instance.
@@ -764,36 +1364,103 @@ export function createNeoOrmClientFromPool<
 		| "preparedStatements"
 		| "beforeQuery"
 		| "afterQuery"
-	>,
+		| "replicaRouting"
+	> & {
+		replicas?: readonly ExistingPoolReplica<Pool>[];
+		pools?: Record<string, Pool>;
+	},
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	ensurePlugins(manifest);
 
+	const multi = hasMultiPoolConfig(options);
 	const schema = resolvePgSchemaName(options?.schema);
-	const executor = createExecutor(pool, pickExecutorOptions(options));
+	const primaryExecutor = createExecutor(
+		pool,
+		pickExecutorOptions(options, multi ? "primary" : undefined),
+	);
 	const appliedManifest = applySchemaToManifest(manifest, schema);
+	const tableIndex = buildManifestIndex(appliedManifest, postgresDialect);
+	const primaryDriver = pgClient(pool);
+	const allDrivers: { name: string; driver: DatabaseClient }[] = [
+		{ name: "primary", driver: primaryDriver },
+	];
 	const runtime: QueryRuntime = {
 		manifest: appliedManifest,
-		tableIndex: buildManifestIndex(appliedManifest, postgresDialect),
+		tableIndex,
 		schema,
-		driver: pgClient(pool),
+		driver: primaryDriver,
 		dialect: postgresDialect,
 		...(options?.migrationsDir !== undefined
 			? { migrationsDir: options.migrationsDir }
 			: {}),
 	};
 
+	const replicaExecutors: NamedReplicaExecutor[] = [];
+	for (const [idx, entry] of (options?.replicas ?? []).entries()) {
+		const replicaPool = isWrappedPoolReplica(entry) ? entry.pool : entry;
+		const name = isWrappedPoolReplica(entry)
+			? (entry.name ?? `replica-${idx}`)
+			: `replica-${idx}`;
+		const weight = isWrappedPoolReplica(entry) ? entry.weight : undefined;
+		allDrivers.push({ name, driver: pgClient(replicaPool) });
+		replicaExecutors.push({
+			name,
+			executor: createExecutor(
+				replicaPool,
+				pickExecutorOptions(options, name),
+			),
+			...(weight !== undefined ? { weight } : {}),
+		});
+	}
+
+	const namedPools = new Map<string, PoolBundle>();
+	for (const [poolName, namedPool] of Object.entries(options?.pools ?? {})) {
+		const driver = pgClient(namedPool);
+		allDrivers.push({ name: poolName, driver });
+		namedPools.set(poolName, {
+			executor: createExecutor(
+				namedPool,
+				pickExecutorOptions(options, poolName),
+			),
+			runtime: {
+				manifest: appliedManifest,
+				tableIndex,
+				schema,
+				driver,
+				dialect: postgresDialect,
+				...(options?.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+			},
+		});
+	}
+
+	const readExecutor =
+		replicaExecutors.length > 0
+			? createReplicaReadExecutor(
+					primaryExecutor,
+					replicaExecutors,
+					options?.replicaRouting,
+				)
+			: primaryExecutor;
+
 	return buildClient<TTables, TIncludes, TRowPayloads>(
-		executor,
+		primaryExecutor,
 		runtime,
 		noopDisconnect,
+		{
+			readExecutor,
+			...(namedPools.size > 0 ? { namedPools } : {}),
+			...(multi ? { allDrivers } : {}),
+		},
 	);
 }
 
 /**
  * Create a typed NeoOrm client from an existing SQLite database handle.
  *
- * `$disconnect()` does not call `db.close()`. The caller owns the handle and
- * must close it.
+ * `$disconnect()` does not call `db.close()`. The caller owns the handle(s)
+ * and must close them.
  *
  * @param manifest - Manifest emitted by `neoorm generate`.
  * @param db - `node:sqlite` / `bun:sqlite` database, or any `SqliteDatabaseLike`.
@@ -813,8 +1480,15 @@ export function createNeoOrmClientFromSqlite<
 	db: SqliteDatabaseLike,
 	options?: Pick<
 		NeoOrmClientOptions,
-		"migrationsDir" | "sqlite" | "beforeQuery" | "afterQuery"
-	>,
+		| "migrationsDir"
+		| "sqlite"
+		| "beforeQuery"
+		| "afterQuery"
+		| "replicaRouting"
+	> & {
+		replicas?: readonly ExistingPoolReplica<SqliteDatabaseLike>[];
+		pools?: Record<string, SqliteDatabaseLike>;
+	},
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	return createNeoOrmSqliteClient(manifest, db, options, false);
 }
@@ -822,7 +1496,7 @@ export function createNeoOrmClientFromSqlite<
 /**
  * Create a typed NeoOrm client from an existing mysql2 promise pool.
  *
- * `$disconnect()` does not call `pool.end()`. The caller owns the pool.
+ * `$disconnect()` does not call `pool.end()`. The caller owns the pool(s).
  */
 export function createNeoOrmClientFromMysql<
 	TTables extends Record<string, TableDef>,
@@ -839,8 +1513,11 @@ export function createNeoOrmClientFromMysql<
 	pool: MysqlPoolLike,
 	options?: Pick<
 		NeoOrmClientOptions,
-		"migrationsDir" | "beforeQuery" | "afterQuery"
-	>,
+		"migrationsDir" | "beforeQuery" | "afterQuery" | "replicaRouting"
+	> & {
+		replicas?: readonly ExistingPoolReplica<MysqlPoolLike>[];
+		pools?: Record<string, MysqlPoolLike>;
+	},
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	return createNeoOrmMysqlClient(manifest, pool, options, false);
 }
@@ -848,7 +1525,7 @@ export function createNeoOrmClientFromMysql<
 /**
  * Create a typed NeoOrm client from an existing `mariadb` pool.
  *
- * `$disconnect()` does not call `pool.end()`. The caller owns the pool.
+ * `$disconnect()` does not call `pool.end()`. The caller owns the pool(s).
  */
 export function createNeoOrmClientFromMariadb<
 	TTables extends Record<string, TableDef>,
@@ -865,8 +1542,11 @@ export function createNeoOrmClientFromMariadb<
 	pool: MariadbPoolLike,
 	options?: Pick<
 		NeoOrmClientOptions,
-		"migrationsDir" | "beforeQuery" | "afterQuery"
-	>,
+		"migrationsDir" | "beforeQuery" | "afterQuery" | "replicaRouting"
+	> & {
+		replicas?: readonly ExistingPoolReplica<MariadbPoolLike>[];
+		pools?: Record<string, MariadbPoolLike>;
+	},
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	return createNeoOrmMariadbClient(manifest, pool, options, false);
 }
@@ -885,20 +1565,37 @@ function createNeoOrmMysqlClient<
 	manifest: Manifest,
 	pool: MysqlPoolLike,
 	options:
-		| Pick<
+		| (Pick<
 				NeoOrmClientOptions,
-				"migrationsDir" | "beforeQuery" | "afterQuery"
-		  >
+				| "migrationsDir"
+				| "beforeQuery"
+				| "afterQuery"
+				| "replicaRouting"
+		  > & {
+				replicas?: readonly ExistingPoolReplica<MysqlPoolLike>[];
+				pools?: Record<string, MysqlPoolLike>;
+		  })
 		| undefined,
 	ownsPool: boolean,
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	ensurePlugins(manifest);
 
+	const multi = hasMultiPoolConfig(options);
+	const cleanups: (() => Promise<void>)[] = [];
 	const driver = mysqlClient(pool, { ownsPool });
+	const allDrivers: { name: string; driver: DatabaseClient }[] = [
+		{ name: "primary", driver },
+	];
+	if (ownsPool) {
+		cleanups.push(async () => {
+			await driver.close();
+		});
+	}
 	const appliedManifest = applySchemaToManifest(manifest, undefined);
+	const tableIndex = buildManifestIndex(appliedManifest, mysqlDialect);
 	const runtime: QueryRuntime = {
 		manifest: appliedManifest,
-		tableIndex: buildManifestIndex(appliedManifest, mysqlDialect),
+		tableIndex,
 		driver,
 		dialect: mysqlDialect,
 		...(options?.migrationsDir !== undefined
@@ -906,15 +1603,79 @@ function createNeoOrmMysqlClient<
 			: {}),
 	};
 
-	const executor = createSqliteExecutor(driver, pickExecutorOptions(options));
+	const primaryExecutor = createSqliteExecutor(
+		driver,
+		pickExecutorOptions(options, multi ? "primary" : undefined),
+	);
+
+	const replicaExecutors: NamedReplicaExecutor[] = [];
+	for (const [idx, entry] of (options?.replicas ?? []).entries()) {
+		const replicaPool = isWrappedPoolReplica(entry) ? entry.pool : entry;
+		const name = isWrappedPoolReplica(entry)
+			? (entry.name ?? `replica-${idx}`)
+			: `replica-${idx}`;
+		const weight = isWrappedPoolReplica(entry) ? entry.weight : undefined;
+		const rDriver = mysqlClient(replicaPool, { ownsPool });
+		allDrivers.push({ name, driver: rDriver });
+		if (ownsPool) {
+			cleanups.push(async () => {
+				await rDriver.close();
+			});
+		}
+		replicaExecutors.push({
+			name,
+			executor: createSqliteExecutor(
+				rDriver,
+				pickExecutorOptions(options, name),
+			),
+			...(weight !== undefined ? { weight } : {}),
+		});
+	}
+
+	const namedPools = new Map<string, PoolBundle>();
+	for (const [poolName, namedPool] of Object.entries(options?.pools ?? {})) {
+		const nDriver = mysqlClient(namedPool, { ownsPool });
+		allDrivers.push({ name: poolName, driver: nDriver });
+		if (ownsPool) {
+			cleanups.push(async () => {
+				await nDriver.close();
+			});
+		}
+		namedPools.set(poolName, {
+			executor: createSqliteExecutor(
+				nDriver,
+				pickExecutorOptions(options, poolName),
+			),
+			runtime: {
+				manifest: appliedManifest,
+				tableIndex,
+				driver: nDriver,
+				dialect: mysqlDialect,
+				...(options?.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+			},
+		});
+	}
+
+	const readExecutor =
+		replicaExecutors.length > 0
+			? createReplicaReadExecutor(
+					primaryExecutor,
+					replicaExecutors,
+					options?.replicaRouting,
+				)
+			: primaryExecutor;
+
 	return buildClient<TTables, TIncludes, TRowPayloads>(
-		executor,
+		primaryExecutor,
 		runtime,
-		ownsPool
-			? async () => {
-					await driver.close();
-				}
-			: noopDisconnect,
+		cleanups.length > 0 ? () => runAllCleanups(cleanups) : noopDisconnect,
+		{
+			readExecutor,
+			...(namedPools.size > 0 ? { namedPools } : {}),
+			...(multi ? { allDrivers } : {}),
+		},
 	);
 }
 
@@ -932,20 +1693,37 @@ function createNeoOrmMariadbClient<
 	manifest: Manifest,
 	pool: MariadbPoolLike,
 	options:
-		| Pick<
+		| (Pick<
 				NeoOrmClientOptions,
-				"migrationsDir" | "beforeQuery" | "afterQuery"
-		  >
+				| "migrationsDir"
+				| "beforeQuery"
+				| "afterQuery"
+				| "replicaRouting"
+		  > & {
+				replicas?: readonly ExistingPoolReplica<MariadbPoolLike>[];
+				pools?: Record<string, MariadbPoolLike>;
+		  })
 		| undefined,
 	ownsPool: boolean,
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	ensurePlugins(manifest);
 
+	const multi = hasMultiPoolConfig(options);
+	const cleanups: (() => Promise<void>)[] = [];
 	const driver = mariadbClient(pool, { ownsPool });
+	const allDrivers: { name: string; driver: DatabaseClient }[] = [
+		{ name: "primary", driver },
+	];
+	if (ownsPool) {
+		cleanups.push(async () => {
+			await driver.close();
+		});
+	}
 	const appliedManifest = applySchemaToManifest(manifest, undefined);
+	const tableIndex = buildManifestIndex(appliedManifest, mariadbDialect);
 	const runtime: QueryRuntime = {
 		manifest: appliedManifest,
-		tableIndex: buildManifestIndex(appliedManifest, mariadbDialect),
+		tableIndex,
 		driver,
 		dialect: mariadbDialect,
 		...(options?.migrationsDir !== undefined
@@ -953,15 +1731,79 @@ function createNeoOrmMariadbClient<
 			: {}),
 	};
 
-	const executor = createSqliteExecutor(driver, pickExecutorOptions(options));
+	const primaryExecutor = createSqliteExecutor(
+		driver,
+		pickExecutorOptions(options, multi ? "primary" : undefined),
+	);
+
+	const replicaExecutors: NamedReplicaExecutor[] = [];
+	for (const [idx, entry] of (options?.replicas ?? []).entries()) {
+		const replicaPool = isWrappedPoolReplica(entry) ? entry.pool : entry;
+		const name = isWrappedPoolReplica(entry)
+			? (entry.name ?? `replica-${idx}`)
+			: `replica-${idx}`;
+		const weight = isWrappedPoolReplica(entry) ? entry.weight : undefined;
+		const rDriver = mariadbClient(replicaPool, { ownsPool });
+		allDrivers.push({ name, driver: rDriver });
+		if (ownsPool) {
+			cleanups.push(async () => {
+				await rDriver.close();
+			});
+		}
+		replicaExecutors.push({
+			name,
+			executor: createSqliteExecutor(
+				rDriver,
+				pickExecutorOptions(options, name),
+			),
+			...(weight !== undefined ? { weight } : {}),
+		});
+	}
+
+	const namedPools = new Map<string, PoolBundle>();
+	for (const [poolName, namedPool] of Object.entries(options?.pools ?? {})) {
+		const nDriver = mariadbClient(namedPool, { ownsPool });
+		allDrivers.push({ name: poolName, driver: nDriver });
+		if (ownsPool) {
+			cleanups.push(async () => {
+				await nDriver.close();
+			});
+		}
+		namedPools.set(poolName, {
+			executor: createSqliteExecutor(
+				nDriver,
+				pickExecutorOptions(options, poolName),
+			),
+			runtime: {
+				manifest: appliedManifest,
+				tableIndex,
+				driver: nDriver,
+				dialect: mariadbDialect,
+				...(options?.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+			},
+		});
+	}
+
+	const readExecutor =
+		replicaExecutors.length > 0
+			? createReplicaReadExecutor(
+					primaryExecutor,
+					replicaExecutors,
+					options?.replicaRouting,
+				)
+			: primaryExecutor;
+
 	return buildClient<TTables, TIncludes, TRowPayloads>(
-		executor,
+		primaryExecutor,
 		runtime,
-		ownsPool
-			? async () => {
-					await driver.close();
-				}
-			: noopDisconnect,
+		cleanups.length > 0 ? () => runAllCleanups(cleanups) : noopDisconnect,
+		{
+			readExecutor,
+			...(namedPools.size > 0 ? { namedPools } : {}),
+			...(multi ? { allDrivers } : {}),
+		},
 	);
 }
 
@@ -979,20 +1821,38 @@ function createNeoOrmSqliteClient<
 	manifest: Manifest,
 	db: SqliteDatabaseLike,
 	options:
-		| Pick<
+		| (Pick<
 				NeoOrmClientOptions,
-				"migrationsDir" | "sqlite" | "beforeQuery" | "afterQuery"
-		  >
+				| "migrationsDir"
+				| "sqlite"
+				| "beforeQuery"
+				| "afterQuery"
+				| "replicaRouting"
+		  > & {
+				replicas?: readonly ExistingPoolReplica<SqliteDatabaseLike>[];
+				pools?: Record<string, SqliteDatabaseLike>;
+		  })
 		| undefined,
 	ownsDatabase: boolean,
 ): TypedNeoOrmClient<TTables, TIncludes, TRowPayloads> {
 	ensurePlugins(manifest);
 
+	const multi = hasMultiPoolConfig(options);
+	const cleanups: (() => Promise<void>)[] = [];
 	const driver = sqliteClient(db, options?.sqlite);
+	const allDrivers: { name: string; driver: DatabaseClient }[] = [
+		{ name: "primary", driver },
+	];
+	if (ownsDatabase) {
+		cleanups.push(async () => {
+			await driver.close();
+		});
+	}
 	const appliedManifest = applySchemaToManifest(manifest, undefined);
+	const tableIndex = buildManifestIndex(appliedManifest, sqliteDialect);
 	const runtime: QueryRuntime = {
 		manifest: appliedManifest,
-		tableIndex: buildManifestIndex(appliedManifest, sqliteDialect),
+		tableIndex,
 		driver,
 		dialect: sqliteDialect,
 		...(options?.migrationsDir !== undefined
@@ -1000,15 +1860,79 @@ function createNeoOrmSqliteClient<
 			: {}),
 	};
 
-	const executor = createSqliteExecutor(driver, pickExecutorOptions(options));
+	const primaryExecutor = createSqliteExecutor(
+		driver,
+		pickExecutorOptions(options, multi ? "primary" : undefined),
+	);
+
+	const replicaExecutors: NamedReplicaExecutor[] = [];
+	for (const [idx, entry] of (options?.replicas ?? []).entries()) {
+		const replicaDb = isWrappedPoolReplica(entry) ? entry.pool : entry;
+		const name = isWrappedPoolReplica(entry)
+			? (entry.name ?? `replica-${idx}`)
+			: `replica-${idx}`;
+		const weight = isWrappedPoolReplica(entry) ? entry.weight : undefined;
+		const rDriver = sqliteClient(replicaDb, options?.sqlite);
+		allDrivers.push({ name, driver: rDriver });
+		if (ownsDatabase) {
+			cleanups.push(async () => {
+				await rDriver.close();
+			});
+		}
+		replicaExecutors.push({
+			name,
+			executor: createSqliteExecutor(
+				rDriver,
+				pickExecutorOptions(options, name),
+			),
+			...(weight !== undefined ? { weight } : {}),
+		});
+	}
+
+	const namedPools = new Map<string, PoolBundle>();
+	for (const [poolName, namedDb] of Object.entries(options?.pools ?? {})) {
+		const nDriver = sqliteClient(namedDb, options?.sqlite);
+		allDrivers.push({ name: poolName, driver: nDriver });
+		if (ownsDatabase) {
+			cleanups.push(async () => {
+				await nDriver.close();
+			});
+		}
+		namedPools.set(poolName, {
+			executor: createSqliteExecutor(
+				nDriver,
+				pickExecutorOptions(options, poolName),
+			),
+			runtime: {
+				manifest: appliedManifest,
+				tableIndex,
+				driver: nDriver,
+				dialect: sqliteDialect,
+				...(options?.migrationsDir !== undefined
+					? { migrationsDir: options.migrationsDir }
+					: {}),
+			},
+		});
+	}
+
+	const readExecutor =
+		replicaExecutors.length > 0
+			? createReplicaReadExecutor(
+					primaryExecutor,
+					replicaExecutors,
+					options?.replicaRouting,
+				)
+			: primaryExecutor;
+
 	return buildClient<TTables, TIncludes, TRowPayloads>(
-		executor,
+		primaryExecutor,
 		runtime,
-		ownsDatabase
-			? async () => {
-					await driver.close();
-				}
-			: noopDisconnect,
+		cleanups.length > 0 ? () => runAllCleanups(cleanups) : noopDisconnect,
+		{
+			readExecutor,
+			...(namedPools.size > 0 ? { namedPools } : {}),
+			...(multi ? { allDrivers } : {}),
+		},
 	);
 }
 
@@ -1019,6 +1943,10 @@ export type {
 	QueryMethod,
 	QueryResultEvent,
 } from "./executor.js";
+export type {
+	ReplicaRoutingOptions,
+	ReplicaRoutingStrategy,
+} from "./multi-pool.js";
 export type {
 	DefaultRowPayloadMap,
 	DefaultWithMap,
