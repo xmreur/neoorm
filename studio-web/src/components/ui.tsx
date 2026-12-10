@@ -285,7 +285,7 @@ export function Dialog({
 	useEffect(() => {
 		if (!open) return;
 		const onKey = (e: KeyboardEvent): void => {
-			if (e.key === "Escape") onClose();
+			if (e.key === "Escape" && !e.defaultPrevented) onClose();
 		};
 		window.addEventListener("keydown", onKey);
 		ref.current
@@ -356,5 +356,49 @@ export function Tabs<T extends string>({
 				</button>
 			))}
 		</div>
+	);
+}
+
+export function ConfirmDialog({
+	open,
+	title,
+	message,
+	confirmLabel = "Confirm",
+	destructive,
+	busy,
+	onConfirm,
+	onCancel,
+}: {
+	open: boolean;
+	title: string;
+	message: string;
+	confirmLabel?: string;
+	destructive?: boolean;
+	busy?: boolean;
+	onConfirm: () => void;
+	onCancel: () => void;
+}): React.JSX.Element | null {
+	return (
+		<Dialog open={open} onClose={onCancel} title={title}>
+			<div className="flex flex-col gap-4">
+				<p className="text-sm text-muted-foreground">{message}</p>
+				<div className="flex justify-end gap-2">
+					<Button
+						variant="outline"
+						onClick={onCancel}
+						disabled={busy}
+					>
+						Cancel
+					</Button>
+					<Button
+						variant={destructive ? "destructive" : "default"}
+						onClick={onConfirm}
+						disabled={busy}
+					>
+						{busy ? "Working…" : confirmLabel}
+					</Button>
+				</div>
+			</div>
+		</Dialog>
 	);
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { StudioMetaResponse } from "../api";
 import { navigate, tableLink } from "../state";
+import { IconArrowRight } from "./icons";
 import {
 	Badge,
 	Button,
@@ -55,7 +56,8 @@ export function SchemaExplorer({
 					size="sm"
 					onClick={() => navigate(tableLink(current))}
 				>
-					Open data →
+					Open data
+					<IconArrowRight />
 				</Button>
 			</div>
 			<div className="grid grid-cols-1 gap-2 xl:grid-cols-2">
@@ -184,7 +186,8 @@ export function SchemaExplorer({
 												)
 											}
 										>
-											Open →
+											Open
+											<IconArrowRight />
 										</Button>
 									</li>
 								))}

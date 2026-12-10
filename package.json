@@ -111,6 +111,7 @@
 		"@vitejs/plugin-react": "^6.1.1",
 		"@xyflow/react": "^12.11.6",
 		"codemirror": "^6.0.2",
+		"lucide-react": "^1.89.0",
 		"mariadb": "^3.4.5",
 		"mysql2": "^3.15.3",
 		"react": "^19.3.0",

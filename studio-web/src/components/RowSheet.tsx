@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
 	api,
+	fullCellText,
 	isGeoKind,
 	navigationWhere,
 	type StudioMetaResponse,
@@ -9,6 +10,17 @@ import {
 } from "../api";
 import { navigate, tableLink } from "../state";
 import { CellEditor, CellView, GeoPreview } from "./CellEditors";
+import { FkInlinePreview } from "./FkPopover";
+import {
+	IconArrowDown,
+	IconArrowRight,
+	IconArrowUp,
+	IconChevron,
+	IconCopy,
+	IconDuplicate,
+	IconTrash,
+} from "./icons";
+import { useToast } from "./Toast";
 import { Button, Dialog, Field, Spinner, Textarea } from "./ui";
 
 function uniqueWhereFor(
@@ -35,20 +47,39 @@ export function RowSheet({
 	meta,
 	table,
 	row,
+	rowLabel,
 	onClose,
 	onChanged,
+	onPrev,
+	onNext,
+	onDuplicate,
+	onDelete,
 }: {
 	meta: StudioMetaResponse;
 	table: StudioTableMeta;
 	row: Record<string, unknown>;
+	rowLabel?: string;
 	onClose: () => void;
-	onChanged: () => void;
+	onChanged: (updatedRow?: Record<string, unknown>) => void;
+	onPrev?: () => void;
+	onNext?: () => void;
+	onDuplicate?: (row: Record<string, unknown>) => void;
+	onDelete?: (row: Record<string, unknown>) => void;
 }): React.JSX.Element {
+	const toast = useToast();
+	const [currentRow, setCurrentRow] = useState<Record<string, unknown>>(row);
 	const [tab, setTab] = useState<"values" | "relations">("values");
 	const [editing, setEditing] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const uniqueWhere = uniqueWhereFor(table, row);
+
+	useEffect(() => {
+		setCurrentRow(row);
+		setEditing(null);
+		setError(null);
+	}, [row]);
+
+	const uniqueWhere = uniqueWhereFor(table, currentRow);
 
 	const saveCell = async (col: string, value: unknown): Promise<void> => {
 		if (!uniqueWhere) {
@@ -62,11 +93,16 @@ export function RowSheet({
 				where: uniqueWhere,
 				data: { [col]: value },
 			});
-			if (updated.row) {
-				for (const [k, v] of Object.entries(updated.row)) row[k] = v;
-			}
+			const nextRow = updated.row
+				? { ...currentRow, ...updated.row }
+				: { ...currentRow, [col]: value };
+			setCurrentRow(nextRow);
 			setEditing(null);
-			onChanged();
+			toast(
+				value === null ? `Set ${col} to NULL` : `Updated ${col}`,
+				"success",
+			);
+			onChanged(nextRow);
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {
@@ -74,15 +110,31 @@ export function RowSheet({
 		}
 	};
 
+	const copyValue = (colName: string, value: unknown): void => {
+		void navigator.clipboard.writeText(fullCellText(value)).then(
+			() => toast(`Copied ${colName}`),
+			() => toast("Clipboard copy failed", "error"),
+		);
+	};
+
 	return (
-		<Dialog open onClose={onClose} title={`${table.accessor} row`} wide>
-			<div className="mb-3 flex gap-1 text-xs">
+		<Dialog
+			open
+			onClose={onClose}
+			title={
+				rowLabel
+					? `${table.accessor} — ${rowLabel}`
+					: `${table.accessor} row`
+			}
+			wide
+		>
+			<div className="mb-3 flex flex-wrap items-center gap-1.5 text-xs">
 				<Button
 					variant={tab === "values" ? "secondary" : "ghost"}
 					size="sm"
 					onClick={() => setTab("values")}
 				>
-					Values
+					Values ({table.columns.length})
 				</Button>
 				<Button
 					variant={tab === "relations" ? "secondary" : "ghost"}
@@ -91,40 +143,134 @@ export function RowSheet({
 				>
 					Relations ({table.relations.length})
 				</Button>
+				<div className="ml-auto flex items-center gap-1">
+					{onPrev || onNext ? (
+						<>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={!onPrev}
+								onClick={onPrev}
+								title="Previous row"
+							>
+								<IconArrowUp />
+								Prev
+							</Button>
+							<Button
+								variant="outline"
+								size="sm"
+								disabled={!onNext}
+								onClick={onNext}
+								title="Next row"
+							>
+								<IconArrowDown />
+								Next
+							</Button>
+						</>
+					) : null}
+					{!meta.readOnly && onDuplicate ? (
+						<Button
+							variant="outline"
+							size="sm"
+							title="Duplicate row"
+							onClick={() => onDuplicate(currentRow)}
+						>
+							<IconDuplicate />
+							Duplicate
+						</Button>
+					) : null}
+					{!meta.readOnly && table.mutable && onDelete ? (
+						<Button
+							variant="ghost"
+							size="sm"
+							className="text-destructive hover:text-destructive"
+							title="Delete row"
+							onClick={() => onDelete(currentRow)}
+						>
+							<IconTrash />
+							Delete
+						</Button>
+					) : null}
+				</div>
 			</div>
 			{error ? (
-				<p className="mb-2 text-xs text-destructive">{error}</p>
+				<p className="mb-2 rounded-md border border-destructive px-2.5 py-1.5 text-xs text-destructive">
+					{error}
+				</p>
 			) : null}
 			{tab === "values" ? (
 				<div className="flex flex-col gap-2">
 					{table.columns.map((col) => {
-						const value = row[col.tsName];
+						const value = currentRow[col.tsName];
 						const isEditing = editing === col.tsName;
+						const canEdit =
+							!meta.readOnly &&
+							table.mutable &&
+							!col.generated &&
+							!col.updatedAt;
+						const isNull = value === null || value === undefined;
+						const fkRel = table.relations.find(
+							(r) =>
+								r.fkColumn === col.tsName &&
+								r.cardinality === "one" &&
+								!r.m2m,
+						);
 						return (
 							<div
 								key={col.tsName}
-								className="rounded-md border border-border p-2"
+								className="rounded-md border border-border p-2.5"
 							>
-								<div className="mono mb-1 flex items-center gap-2 text-xs">
+								<div className="mono mb-1.5 flex items-center gap-2 text-xs">
 									<span className="font-medium">
 										{col.tsName}
 									</span>
 									<span className="text-muted-foreground">
 										{col.kind}
+										{col.nullable ? "?" : ""}
 										{col.sqlName !== col.tsName
 											? ` → ${col.sqlName}`
 											: ""}
+										{col.primary ? " • pk" : ""}
 										{col.hidden ? " • hidden" : ""}
 										{col.generated ? " • generated" : ""}
 									</span>
-									<span className="ml-auto flex gap-1">
-										{!meta.readOnly &&
-										!col.generated &&
-										!col.updatedAt &&
+									<span className="ml-auto flex items-center gap-1">
+										<Button
+											variant="ghost"
+											size="sm"
+											className="h-6 px-1.5 text-muted-foreground"
+											title="Copy value"
+											onClick={() =>
+												copyValue(col.tsName, value)
+											}
+										>
+											<IconCopy />
+										</Button>
+										{canEdit &&
+										col.nullable &&
+										!isNull &&
 										!isEditing ? (
+											<Button
+												variant="outline"
+												size="sm"
+												className="mono h-6 px-1.5 text-[11px]"
+												disabled={busy}
+												title={`Set ${col.tsName} to NULL`}
+												onClick={() =>
+													void saveCell(
+														col.tsName,
+														null,
+													)
+												}
+											>
+												Set NULL
+											</Button>
+										) : null}
+										{canEdit && !isEditing ? (
 											<Button
 												variant="ghost"
 												size="sm"
+												className="h-6 px-2"
 												onClick={() =>
 													setEditing(col.tsName)
 												}
@@ -143,8 +289,21 @@ export function RowSheet({
 										}
 										onCancel={() => setEditing(null)}
 									/>
+								) : canEdit ? (
+									<button
+										type="button"
+										className="block w-full cursor-text rounded px-1.5 py-1 text-left text-sm hover:bg-secondary/60"
+										title="Click to edit"
+										onClick={() => setEditing(col.tsName)}
+									>
+										<CellView
+											value={value}
+											column={col}
+											wrap
+										/>
+									</button>
 								) : (
-									<div className="text-sm">
+									<div className="rounded px-1.5 py-1 text-sm">
 										<CellView
 											value={value}
 											column={col}
@@ -155,10 +314,22 @@ export function RowSheet({
 								{isGeoKind(col.kind) ? (
 									<GeoPreview value={value} />
 								) : null}
+								{fkRel && !isNull ? (
+									<FkInlinePreview
+										meta={meta}
+										sourceTable={table}
+										row={currentRow}
+										relation={fkRel}
+									/>
+								) : null}
 							</div>
 						);
 					})}
-					{busy ? <Spinner /> : null}
+					{busy ? (
+						<div className="flex items-center gap-2 text-xs text-muted-foreground">
+							<Spinner /> Saving…
+						</div>
+					) : null}
 				</div>
 			) : (
 				<div className="flex flex-col gap-3">
@@ -178,10 +349,10 @@ export function RowSheet({
 							key={rel.name}
 							meta={meta}
 							table={table}
-							row={row}
+							row={currentRow}
 							relation={rel}
 							uniqueWhere={uniqueWhere}
-							onChanged={onChanged}
+							onChanged={() => onChanged()}
 						/>
 					))}
 				</div>
@@ -296,13 +467,15 @@ function RelationCard({
 			<div className="flex items-center gap-2 text-xs">
 				<button
 					type="button"
-					className="mono font-medium hover:underline"
+					className="mono inline-flex items-center gap-1 font-medium hover:underline"
 					onClick={() => setOpen((v) => !v)}
 				>
-					{open ? "▾" : "▸"} {relation.name}
+					<IconChevron direction={open ? "down" : "right"} />
+					{relation.name}
 				</button>
-				<span className="text-muted-foreground">
-					→ {relation.targetAccessor} ({relation.cardinality}
+				<span className="inline-flex items-center gap-1 text-muted-foreground">
+					<IconArrowRight />
+					{relation.targetAccessor} ({relation.cardinality}
 					{relation.m2m ? ", m2m" : ""})
 				</span>
 				<span className="ml-auto flex gap-1">
@@ -318,7 +491,8 @@ function RelationCard({
 								)
 							}
 						>
-							Open table →
+							Open table
+							<IconArrowRight />
 						</Button>
 					) : null}
 				</span>

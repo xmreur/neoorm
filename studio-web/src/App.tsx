@@ -8,6 +8,7 @@ import { QueryPlayground } from "./components/QueryPlayground";
 import { SchemaExplorer } from "./components/SchemaExplorer";
 import { Sidebar } from "./components/Sidebar";
 import { SqlConsole } from "./components/SqlConsole";
+import { ToastProvider } from "./components/Toast";
 import { TopBar } from "./components/TopBar";
 import { Button, Empty, Input, Spinner } from "./components/ui";
 import { useStudio } from "./state";
@@ -74,54 +75,60 @@ export function App(): React.JSX.Element {
 			: null;
 
 	return (
-		<div className="flex h-screen flex-col">
-			<TopBar meta={meta} />
-			{meta.metaSource === "snapshot" ? (
-				<p className="studio-callout-warning border-b border-border px-3 py-1.5 text-xs">
-					<span className="font-semibold text-warning">
-						Snapshot fallback:
-					</span>{" "}
-					schema.ts did not compile; Studio is showing snapshot.json
-					and may be stale. Fix schema.ts and restart, or run{" "}
-					<span className="mono">neoorm generate</span>.
-				</p>
-			) : null}
-			<div className="flex min-h-0 flex-1">
-				{(route.view === "tables" || route.view === "schema") && (
-					<Sidebar
-						meta={meta}
-						collapsed={collapsed}
-						onToggle={() => setCollapsed((v) => !v)}
-					/>
-				)}
-				<main className="min-w-0 flex-1">
-					{route.view === "tables" ? (
-						tableAccessor ? (
-							<DataGrid
-								key={tableAccessor}
-								accessor={tableAccessor}
-								meta={meta}
-							/>
-						) : (
-							<Empty
-								title="No tables"
-								hint="Generate the client first: bunx neoorm generate."
-							/>
-						)
-					) : route.view === "sql" ? (
-						<SqlConsole meta={meta} />
-					) : route.view === "query" ? (
-						<QueryPlayground meta={meta} />
-					) : route.view === "schema" ? (
-						<SchemaExplorer meta={meta} accessor={route.accessor} />
-					) : route.view === "er" ? (
-						<ErGraph />
-					) : (
-						<MigrateStatus />
+		<ToastProvider>
+			<div className="flex h-screen flex-col">
+				<TopBar meta={meta} />
+				{meta.metaSource === "snapshot" ? (
+					<p className="studio-callout-warning border-b border-border px-3 py-1.5 text-xs">
+						<span className="font-semibold text-warning">
+							Snapshot fallback:
+						</span>{" "}
+						schema.ts did not compile; Studio is showing
+						snapshot.json and may be stale. Fix schema.ts and
+						restart, or run{" "}
+						<span className="mono">neoorm generate</span>.
+					</p>
+				) : null}
+				<div className="flex min-h-0 flex-1">
+					{(route.view === "tables" || route.view === "schema") && (
+						<Sidebar
+							meta={meta}
+							collapsed={collapsed}
+							onToggle={() => setCollapsed((v) => !v)}
+						/>
 					)}
-				</main>
+					<main className="min-w-0 flex-1">
+						{route.view === "tables" ? (
+							tableAccessor ? (
+								<DataGrid
+									key={tableAccessor}
+									accessor={tableAccessor}
+									meta={meta}
+								/>
+							) : (
+								<Empty
+									title="No tables"
+									hint="Generate the client first: bunx neoorm generate."
+								/>
+							)
+						) : route.view === "sql" ? (
+							<SqlConsole meta={meta} />
+						) : route.view === "query" ? (
+							<QueryPlayground meta={meta} />
+						) : route.view === "schema" ? (
+							<SchemaExplorer
+								meta={meta}
+								accessor={route.accessor}
+							/>
+						) : route.view === "er" ? (
+							<ErGraph />
+						) : (
+							<MigrateStatus />
+						)}
+					</main>
+				</div>
+				<CommandPalette meta={meta} />
 			</div>
-			<CommandPalette meta={meta} />
-		</div>
+		</ToastProvider>
 	);
 }

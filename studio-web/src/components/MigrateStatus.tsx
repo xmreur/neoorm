@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { IconCheck } from "./icons";
 import {
 	Badge,
 	Button,
@@ -100,7 +101,9 @@ export function MigrateStatus(): React.JSX.Element {
 									key={m.name}
 									className="flex items-center gap-2"
 								>
-									<Badge>✓</Badge>
+									<Badge>
+										<IconCheck />
+									</Badge>
 									<span className="mono">{m.name}</span>
 									<span className="text-muted-foreground">
 										{new Date(m.appliedAt).toLocaleString()}

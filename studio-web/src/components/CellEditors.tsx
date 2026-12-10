@@ -12,6 +12,7 @@ import {
 	isGeoKind,
 	isJsonKind,
 	isMarker,
+	isNumericKind,
 	type StudioColumnMeta,
 } from "../api";
 import { cn } from "./lib";
@@ -21,7 +22,12 @@ import { Button, Select, Textarea } from "./ui";
 function useEditorFocus<T extends HTMLElement>(): RefObject<T | null> {
 	const ref = useRef<T>(null);
 	useEffect(() => {
-		ref.current?.focus();
+		const el = ref.current;
+		if (!el) return;
+		el.focus();
+		if (el instanceof HTMLInputElement && el.type === "text") {
+			el.select();
+		}
 	}, []);
 	return ref;
 }
@@ -45,10 +51,37 @@ export function CellView({
 				<button
 					type="button"
 					className="text-[11px] text-primary hover:underline"
-					onClick={() => setRevealed(true)}
+					onClick={(e) => {
+						e.stopPropagation();
+						setRevealed(true);
+					}}
 				>
 					reveal
 				</button>
+			</span>
+		);
+	}
+	if (typeof value === "boolean") {
+		return (
+			<span
+				className={cn(
+					"mono inline-block rounded px-1.5 py-0.5 text-[11px] font-medium",
+					value
+						? "bg-success/15 text-success"
+						: "bg-secondary text-muted-foreground",
+				)}
+			>
+				{value ? "true" : "false"}
+			</span>
+		);
+	}
+	if (value === "") {
+		return (
+			<span
+				title="Empty string"
+				className="mono text-[11px] text-muted-foreground/70"
+			>
+				&quot;&quot;
 			</span>
 		);
 	}
@@ -67,9 +100,10 @@ export function CellView({
 				<button
 					type="button"
 					className="text-[11px] text-primary hover:underline"
-					onClick={() =>
-						downloadBase64(value.base64 ?? "", column.tsName)
-					}
+					onClick={(e) => {
+						e.stopPropagation();
+						downloadBase64(value.base64 ?? "", column.tsName);
+					}}
 				>
 					download
 				</button>
@@ -77,7 +111,10 @@ export function CellView({
 					<button
 						type="button"
 						className="ml-1 text-[11px] text-muted-foreground hover:underline"
-						onClick={() => setRevealed(false)}
+						onClick={(e) => {
+							e.stopPropagation();
+							setRevealed(false);
+						}}
 					>
 						hide
 					</button>
@@ -101,7 +138,10 @@ export function CellView({
 				<button
 					type="button"
 					className="ml-1 text-[11px] text-muted-foreground hover:underline"
-					onClick={() => setRevealed(false)}
+					onClick={(e) => {
+						e.stopPropagation();
+						setRevealed(false);
+					}}
 				>
 					hide
 				</button>
@@ -110,85 +150,227 @@ export function CellView({
 	);
 }
 
+function pad2(n: number): string {
+	return String(n).padStart(2, "0");
+}
+
 function toLocalInput(iso: string): string {
 	const d = new Date(iso);
 	if (Number.isNaN(d.getTime())) return "";
-	const pad = (n: number): string => String(n).padStart(2, "0");
-	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
+
+function nowLocalInput(): string {
+	const d = new Date();
+	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function todayDateInput(): string {
+	const d = new Date();
+	return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function nowTimeInput(): string {
+	const d = new Date();
+	return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+const NULL_SENTINEL = "__NEOORM_NULL__";
 
 export function CellEditor({
 	column,
 	value,
 	onCommit,
 	onCancel,
+	onNavigate,
 }: {
 	column: StudioColumnMeta;
 	value: unknown;
 	onCommit: (value: unknown) => void;
 	onCancel: () => void;
+	onNavigate?: (direction: "next" | "prev") => void;
 }): React.JSX.Element {
 	const [draft, setDraft] = useState<string>(() => {
 		if (isMarker(value) && value.__neoorm === "bytes")
 			return base64ToHex(value.base64 ?? "");
+		if (column.kind === "timestamp") {
+			const initial =
+				typeof value === "string"
+					? value
+					: ((value as { value?: string } | null)?.value ?? "");
+			return initial ? toLocalInput(initial) : "";
+		}
 		return editText(value);
 	});
 	const inputFocus = useEditorFocus<HTMLInputElement>();
 	const selectFocus = useEditorFocus<HTMLSelectElement>();
 	const areaFocus = useEditorFocus<HTMLTextAreaElement>();
 	const [bytesName, setBytesName] = useState<string | null>(null);
+	const doneRef = useRef(false);
 
-	const commitText = (text: string): void => {
-		if (text === "" && column.nullable) {
-			onCommit(null);
-			return;
-		}
+	const finishCommit = (nextValue: unknown, nav?: "next" | "prev"): void => {
+		if (doneRef.current) return;
+		doneRef.current = true;
+		onCommit(nextValue);
+		if (nav && onNavigate) onNavigate(nav);
+	};
+
+	const finishCancel = (): void => {
+		if (doneRef.current) return;
+		doneRef.current = true;
+		onCancel();
+	};
+
+	const coerceAndCommit = (text: string, nav?: "next" | "prev"): void => {
 		if (column.kind === "bool") {
-			if (text === "true") onCommit(true);
-			else if (text === "false") onCommit(false);
-			else onCommit(null);
+			if (text === "true") finishCommit(true, nav);
+			else if (text === "false") finishCommit(false, nav);
+			else if (column.nullable) finishCommit(null, nav);
+			else finishCancel();
 			return;
 		}
 		if (["int", "serial", "real", "double"].includes(column.kind)) {
 			if (text.trim() === "") {
-				onCommit(null);
+				if (column.nullable) finishCommit(null, nav);
+				else finishCancel();
 				return;
 			}
 			const n = Number(text);
-			onCommit(Number.isFinite(n) ? n : text);
+			finishCommit(Number.isFinite(n) ? n : text, nav);
 			return;
 		}
-		onCommit(text);
+		if (
+			isNumericKind(column.kind) ||
+			column.kind === "timestamp" ||
+			column.kind === "date" ||
+			column.kind === "time"
+		) {
+			if (text.trim() === "") {
+				if (column.nullable) finishCommit(null, nav);
+				else finishCancel();
+				return;
+			}
+			finishCommit(text, nav);
+			return;
+		}
+		finishCommit(text, nav);
+	};
+
+	const nullButton = column.nullable ? (
+		<Button
+			size="sm"
+			variant="outline"
+			title="Set to NULL (Alt+Backspace)"
+			className="mono shrink-0 px-1.5 text-[11px]"
+			onMouseDown={(e) => e.preventDefault()}
+			onClick={() => finishCommit(null)}
+		>
+			NULL
+		</Button>
+	) : null;
+
+	const handleStandardKeyDown = (
+		e: React.KeyboardEvent<HTMLInputElement>,
+		currentText: string,
+	): void => {
+		if (e.key === "Escape") {
+			e.preventDefault();
+			finishCancel();
+			return;
+		}
+		if (e.key === "Enter") {
+			e.preventDefault();
+			coerceAndCommit(currentText);
+			return;
+		}
+		if (e.key === "Tab" && onNavigate) {
+			e.preventDefault();
+			coerceAndCommit(currentText, e.shiftKey ? "prev" : "next");
+			return;
+		}
+		if (e.altKey && e.key === "Backspace" && column.nullable) {
+			e.preventDefault();
+			finishCommit(null);
+		}
 	};
 
 	if (column.kind === "bool") {
 		const current =
-			value === true ? "true" : value === false ? "false" : "";
+			value === true
+				? "true"
+				: value === false
+					? "false"
+					: column.nullable
+						? NULL_SENTINEL
+						: "";
 		return (
 			<Select
 				ref={selectFocus}
 				value={current}
-				onChange={(e) => commitText(e.target.value)}
-				onKeyDown={(e) => e.key === "Escape" && onCancel()}
+				onChange={(e) => {
+					const v = e.target.value;
+					if (v === NULL_SENTINEL) finishCommit(null);
+					else coerceAndCommit(v);
+				}}
+				onBlur={() => finishCancel()}
+				onKeyDown={(e) => {
+					if (e.key === "Escape") {
+						e.preventDefault();
+						finishCancel();
+					} else if (e.key === "Tab" && onNavigate) {
+						e.preventDefault();
+						finishCancel();
+						onNavigate(e.shiftKey ? "prev" : "next");
+					}
+				}}
 			>
-				<option value="">—</option>
+				{!column.nullable && value !== true && value !== false ? (
+					<option value="">—</option>
+				) : null}
 				<option value="true">true</option>
 				<option value="false">false</option>
-				{column.nullable ? <option value="null">NULL</option> : null}
+				{column.nullable ? (
+					<option value={NULL_SENTINEL}>NULL</option>
+				) : null}
 			</Select>
 		);
 	}
 
 	const enums = enumValues(column);
 	if (enums) {
+		const current =
+			typeof value === "string"
+				? value
+				: column.nullable
+					? NULL_SENTINEL
+					: "";
 		return (
 			<Select
 				ref={selectFocus}
-				value={typeof value === "string" ? value : ""}
-				onChange={(e) => commitText(e.target.value)}
-				onKeyDown={(e) => e.key === "Escape" && onCancel()}
+				value={current}
+				onChange={(e) => {
+					const v = e.target.value;
+					if (v === NULL_SENTINEL) finishCommit(null);
+					else if (v !== "") finishCommit(v);
+				}}
+				onBlur={() => finishCancel()}
+				onKeyDown={(e) => {
+					if (e.key === "Escape") {
+						e.preventDefault();
+						finishCancel();
+					} else if (e.key === "Tab" && onNavigate) {
+						e.preventDefault();
+						finishCancel();
+						onNavigate(e.shiftKey ? "prev" : "next");
+					}
+				}}
 			>
-				<option value="">—</option>
+				{!column.nullable && typeof value !== "string" ? (
+					<option value="">—</option>
+				) : null}
+				{column.nullable ? (
+					<option value={NULL_SENTINEL}>NULL</option>
+				) : null}
 				{enums.map((v) => (
 					<option key={v} value={v}>
 						{v}
@@ -199,40 +381,71 @@ export function CellEditor({
 	}
 
 	if (column.kind === "timestamp") {
-		const initial =
-			typeof value === "string"
-				? value
-				: ((value as { value?: string } | null)?.value ?? "");
 		return (
-			<input
-				ref={inputFocus}
-				type="datetime-local"
-				className="h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm outline-none focus:border-ring"
-				defaultValue={initial ? toLocalInput(initial) : ""}
-				onKeyDown={(e) => {
-					if (e.key === "Escape") onCancel();
-					if (e.key === "Enter")
-						commitText((e.target as HTMLInputElement).value);
-				}}
-				onBlur={(e) => commitText(e.target.value)}
-			/>
+			<div className="flex items-center gap-1">
+				<input
+					ref={inputFocus}
+					type="datetime-local"
+					className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm outline-none focus:border-ring"
+					value={draft}
+					onChange={(e) => setDraft(e.target.value)}
+					onKeyDown={(e) => handleStandardKeyDown(e, draft)}
+					onBlur={() => coerceAndCommit(draft)}
+				/>
+				<Button
+					size="sm"
+					variant="outline"
+					title="Fill current local timestamp"
+					className="shrink-0 px-1.5 text-[11px]"
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={() => {
+						const now = nowLocalInput();
+						setDraft(now);
+						coerceAndCommit(now);
+					}}
+				>
+					Now
+				</Button>
+				{nullButton}
+			</div>
 		);
 	}
 
 	if (column.kind === "date" || column.kind === "time") {
 		return (
-			<input
-				ref={inputFocus}
-				type={column.kind}
-				className="h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm outline-none focus:border-ring"
-				defaultValue={typeof value === "string" ? value : ""}
-				onKeyDown={(e) => {
-					if (e.key === "Escape") onCancel();
-					if (e.key === "Enter")
-						commitText((e.target as HTMLInputElement).value);
-				}}
-				onBlur={(e) => commitText(e.target.value)}
-			/>
+			<div className="flex items-center gap-1">
+				<input
+					ref={inputFocus}
+					type={column.kind}
+					className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm outline-none focus:border-ring"
+					value={draft}
+					onChange={(e) => setDraft(e.target.value)}
+					onKeyDown={(e) => handleStandardKeyDown(e, draft)}
+					onBlur={() => coerceAndCommit(draft)}
+				/>
+				<Button
+					size="sm"
+					variant="outline"
+					title={
+						column.kind === "date"
+							? "Fill today's date"
+							: "Fill current time"
+					}
+					className="shrink-0 px-1.5 text-[11px]"
+					onMouseDown={(e) => e.preventDefault()}
+					onClick={() => {
+						const now =
+							column.kind === "date"
+								? todayDateInput()
+								: nowTimeInput();
+						setDraft(now);
+						coerceAndCommit(now);
+					}}
+				>
+					{column.kind === "date" ? "Today" : "Now"}
+				</Button>
+				{nullButton}
+			</div>
 		);
 	}
 
@@ -255,26 +468,27 @@ export function CellEditor({
 							const result = reader.result;
 							if (typeof result !== "string") return;
 							const next = result.split(",")[1] ?? "";
-							onCommit({ __neoorm: "bytes", base64: next });
+							finishCommit({ __neoorm: "bytes", base64: next });
 						};
 						reader.readAsDataURL(file);
 					}}
 				/>
 				<input
 					ref={inputFocus}
-					className="h-8 w-full rounded-md border border-input bg-transparent px-2 font-mono text-xs outline-none focus:border-ring"
+					className="h-8 w-full rounded-md border border-input bg-card px-2 font-mono text-xs outline-none focus:border-ring"
 					placeholder="hex…"
 					value={draft}
 					onChange={(e) => setDraft(e.target.value)}
 					onKeyDown={(e) => {
-						if (e.key === "Escape") onCancel();
+						if (e.key === "Escape") finishCancel();
 						if (e.key === "Enter") {
 							const hex = (e.target as HTMLInputElement).value;
 							if (hex.trim() === "") {
-								onCommit(column.nullable ? null : hex);
+								if (column.nullable) finishCommit(null);
+								else finishCommit(hex);
 								return;
 							}
-							onCommit({
+							finishCommit({
 								__neoorm: "bytes",
 								base64: hexToBase64(hex),
 							});
@@ -287,6 +501,22 @@ export function CellEditor({
 					</span>
 				) : null}
 				<div className="flex gap-1">
+					<Button
+						size="sm"
+						onClick={() => {
+							if (draft.trim() === "") {
+								if (column.nullable) finishCommit(null);
+								else finishCommit(draft);
+								return;
+							}
+							finishCommit({
+								__neoorm: "bytes",
+								base64: hexToBase64(draft),
+							});
+						}}
+					>
+						Set
+					</Button>
 					{base64 ? (
 						<Button
 							size="sm"
@@ -298,14 +528,16 @@ export function CellEditor({
 							Download
 						</Button>
 					) : null}
-					<Button
-						size="sm"
-						variant="outline"
-						onClick={() => commitText("")}
-					>
-						Set NULL
-					</Button>
-					<Button size="sm" variant="ghost" onClick={onCancel}>
+					{column.nullable ? (
+						<Button
+							size="sm"
+							variant="outline"
+							onClick={() => finishCommit(null)}
+						>
+							Set NULL
+						</Button>
+					) : null}
+					<Button size="sm" variant="ghost" onClick={finishCancel}>
 						Cancel
 					</Button>
 				</div>
@@ -315,29 +547,31 @@ export function CellEditor({
 
 	if (column.kind === "uuid" || column.kind === "id") {
 		return (
-			<div className="flex gap-1">
+			<div className="flex items-center gap-1">
 				<input
 					ref={inputFocus}
-					className="h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm outline-none focus:border-ring"
+					type="text"
+					className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm outline-none focus:border-ring"
 					value={draft}
 					onChange={(e) => setDraft(e.target.value)}
-					onKeyDown={(e) => {
-						if (e.key === "Escape") onCancel();
-						if (e.key === "Enter") commitText(draft);
-					}}
+					onKeyDown={(e) => handleStandardKeyDown(e, draft)}
+					onBlur={() => coerceAndCommit(draft)}
 				/>
 				<Button
 					size="sm"
 					variant="outline"
 					title="Generate a UUID"
+					className="shrink-0 px-1.5 text-[11px]"
+					onMouseDown={(e) => e.preventDefault()}
 					onClick={() => {
 						const id = crypto.randomUUID();
 						setDraft(id);
-						commitText(id);
+						finishCommit(id);
 					}}
 				>
 					Gen
 				</Button>
+				{nullButton}
 			</div>
 		);
 	}
@@ -346,8 +580,9 @@ export function CellEditor({
 		return (
 			<JsonCellEditor
 				value={draft}
-				onCommit={(text) => commitText(text)}
-				onCancel={onCancel}
+				onCommit={(text) => finishCommit(text)}
+				onSetNull={() => finishCommit(null)}
+				onCancel={finishCancel}
 				nullable={column.nullable}
 			/>
 		);
@@ -366,22 +601,33 @@ export function CellEditor({
 					rows={4}
 					value={draft}
 					onChange={(e) => setDraft(e.target.value)}
-					onKeyDown={(e) => e.key === "Escape" && onCancel()}
+					onKeyDown={(e) => {
+						if (e.key === "Escape") {
+							e.preventDefault();
+							finishCancel();
+						} else if (
+							(e.metaKey || e.ctrlKey) &&
+							e.key === "Enter"
+						) {
+							e.preventDefault();
+							coerceAndCommit(draft);
+						}
+					}}
 				/>
-				<div className="flex gap-1">
-					<Button size="sm" onClick={() => commitText(draft)}>
-						Set
+				<div className="flex items-center gap-1">
+					<Button size="sm" onClick={() => coerceAndCommit(draft)}>
+						Set (⌘↵)
 					</Button>
 					{column.nullable ? (
 						<Button
 							size="sm"
 							variant="outline"
-							onClick={() => onCommit(null)}
+							onClick={() => finishCommit(null)}
 						>
 							NULL
 						</Button>
 					) : null}
-					<Button size="sm" variant="ghost" onClick={onCancel}>
+					<Button size="sm" variant="ghost" onClick={finishCancel}>
 						Cancel
 					</Button>
 				</div>
@@ -390,17 +636,18 @@ export function CellEditor({
 	}
 
 	return (
-		<input
-			ref={inputFocus}
-			className="h-8 w-full rounded-md border border-input bg-transparent px-2 text-sm outline-none focus:border-ring"
-			value={draft}
-			onChange={(e) => setDraft(e.target.value)}
-			onKeyDown={(e) => {
-				if (e.key === "Escape") onCancel();
-				if (e.key === "Enter") commitText(draft);
-			}}
-			onBlur={() => commitText(draft)}
-		/>
+		<div className="flex items-center gap-1">
+			<input
+				ref={inputFocus}
+				type="text"
+				className="h-8 min-w-0 flex-1 rounded-md border border-input bg-card px-2 text-sm outline-none focus:border-ring"
+				value={draft}
+				onChange={(e) => setDraft(e.target.value)}
+				onKeyDown={(e) => handleStandardKeyDown(e, draft)}
+				onBlur={() => coerceAndCommit(draft)}
+			/>
+			{nullButton}
+		</div>
 	);
 }
 
@@ -456,11 +703,13 @@ export function GeoPreview({
 function JsonCellEditor({
 	value,
 	onCommit,
+	onSetNull,
 	onCancel,
 	nullable,
 }: {
 	value: string;
 	onCommit: (text: string) => void;
+	onSetNull: () => void;
 	onCancel: () => void;
 	nullable: boolean;
 }): React.JSX.Element {
@@ -520,14 +769,10 @@ function JsonCellEditor({
 						onCommit(viewRef.current?.state.doc.toString() ?? value)
 					}
 				>
-					Set
+					Set (⌘↵)
 				</Button>
 				{nullable ? (
-					<Button
-						size="sm"
-						variant="outline"
-						onClick={() => onCommit("")}
-					>
+					<Button size="sm" variant="outline" onClick={onSetNull}>
 						NULL
 					</Button>
 				) : null}

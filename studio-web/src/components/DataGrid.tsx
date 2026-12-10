@@ -3,24 +3,58 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	api,
 	downloadExport,
+	enumValues,
 	formatCell,
+	fullCellText,
 	isTextKind,
 	navigationWhere,
 	qualifiedSqlTable,
 	quoteSqlIdent,
-	StudioApiError,
 	type StudioColumnMeta,
 	type StudioMetaResponse,
+	type StudioRelationMeta,
 	type StudioTableMeta,
 } from "../api";
 import { navigate, tableLink, useStudio } from "../state";
 import { CellEditor, CellView } from "./CellEditors";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { FkPopover } from "./FkPopover";
+import { BulkEditDialog, ImportDialog, NewRowDialog } from "./GridDialogs";
+import {
+	IconArrowDown,
+	IconArrowLeft,
+	IconArrowRight,
+	IconArrowUp,
+	IconClose,
+	IconCode,
+	IconColumns,
+	IconCopy,
+	IconDownload,
+	IconDuplicate,
+	IconEdit,
+	IconExpand,
+	IconExternalLink,
+	IconEye,
+	IconFilter,
+	IconGenerated,
+	IconHidden,
+	IconKey,
+	IconNull,
+	IconPlus,
+	IconRefresh,
+	IconTrash,
+	IconUndo,
+	IconUnique,
+	IconUpload,
+	IconWrap,
+} from "./icons";
 import { cn } from "./lib";
 import { RowSheet } from "./RowSheet";
+import { useToast } from "./Toast";
 import {
 	Badge,
 	Button,
-	Dialog,
+	ConfirmDialog,
 	Empty,
 	Field,
 	Input,
@@ -196,6 +230,27 @@ function parseFilterValue(
 	return { [op]: trimmed };
 }
 
+const FILTER_OP_LABELS: Record<string, string> = {
+	contains: "contains",
+	startsWith: "starts with",
+	endsWith: "ends with",
+	equals: "equals",
+	search: "matches text",
+	gt: "is greater than",
+	gte: "is at least (≥)",
+	lt: "is less than",
+	lte: "is at most (≤)",
+	in: "is one of",
+	isNull: "is empty (NULL)",
+	isNotNull: "is not empty",
+	jsonContains: "contains JSON",
+	hasKey: "has key",
+	path: "has path",
+	has: "contains item",
+	hasEvery: "contains all of",
+	hasSome: "contains any of",
+};
+
 function filtersToWhere(
 	table: StudioTableMeta,
 	filters: Filter[],
@@ -205,6 +260,13 @@ function filtersToWhere(
 	for (const f of filters) {
 		const column = table.columns.find((c) => c.tsName === f.column);
 		if (!column) continue;
+		if (
+			f.op !== "isNull" &&
+			f.op !== "isNotNull" &&
+			f.value.trim() === ""
+		) {
+			continue;
+		}
 		const predicate = parseFilterValue(
 			column,
 			f.op,
@@ -265,6 +327,28 @@ function rowKeyFor(
 
 function valuesEqual(a: unknown, b: unknown): boolean {
 	return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function isColumnEditable(
+	readOnly: boolean,
+	table: StudioTableMeta,
+	col: StudioColumnMeta,
+): boolean {
+	return !readOnly && table.mutable && !col.generated && !col.updatedAt;
+}
+
+function duplicateSeedFor(
+	table: StudioTableMeta,
+	row: Record<string, unknown>,
+): Record<string, unknown> {
+	const seed: Record<string, unknown> = {};
+	for (const col of table.columns) {
+		if (col.generated || col.updatedAt || col.primary || col.unique)
+			continue;
+		const v = row[col.tsName];
+		if (v !== undefined) seed[col.tsName] = v;
+	}
+	return seed;
 }
 
 function download(filename: string, content: string, mime: string): void {
@@ -349,6 +433,14 @@ function rowsToCsv(columns: string[], rows: Record<string, unknown>[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
+function filterChipLabel(f: Filter): string {
+	const prefix = f.not ? "NOT " : "";
+	const opLabel = FILTER_OP_LABELS[f.op] ?? f.op;
+	if (f.op === "isNull" || f.op === "isNotNull")
+		return `${prefix}${f.column} ${opLabel}`;
+	return `${prefix}${f.column} ${opLabel} ${f.value}`;
+}
+
 export function DataGrid({
 	accessor,
 	meta,
@@ -357,6 +449,7 @@ export function DataGrid({
 	meta: StudioMetaResponse;
 }): React.JSX.Element {
 	const { route } = useStudio();
+	const toast = useToast();
 	const table = meta.tables[accessor];
 	const mustTable = (): StudioTableMeta => {
 		if (!table) throw new Error(`Unknown table "${accessor}"`);
@@ -415,14 +508,15 @@ export function DataGrid({
 	const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>(
 		{},
 	);
-	const [newRows, setNewRows] = useState<
-		{ id: string; data: Record<string, unknown> }[]
-	>([]);
 	const [newRowOpen, setNewRowOpen] = useState(false);
-	const [sheetRow, setSheetRow] = useState<{
-		row: Record<string, unknown>;
-		index: number;
+	const [duplicateSeed, setDuplicateSeed] = useState<
+		Record<string, unknown> | undefined
+	>(undefined);
+	const [bulkEditOpen, setBulkEditOpen] = useState(false);
+	const [confirmDelete, setConfirmDelete] = useState<{
+		keys: string[];
 	} | null>(null);
+	const [sheetIndex, setSheetIndex] = useState<number | null>(null);
 	const [importOpen, setImportOpen] = useState(false);
 	const [saveState, setSaveState] = useState<SaveState>({
 		saving: false,
@@ -432,7 +526,27 @@ export function DataGrid({
 		key: string;
 		col: string;
 	} | null>(null);
-	const [filterId, setFilterId] = useState(1);
+	const [focusedCell, setFocusedCell] = useState<{
+		rowIndex: number;
+		colIndex: number;
+	} | null>(null);
+	const [contextMenu, setContextMenu] = useState<{
+		x: number;
+		y: number;
+		rowIndex: number;
+		colIndex: number;
+	} | null>(null);
+	const [fkPreview, setFkPreview] = useState<{
+		row: Record<string, unknown>;
+		relation: StudioRelationMeta;
+		anchorRect: {
+			left: number;
+			top: number;
+			bottom: number;
+			right: number;
+		};
+	} | null>(null);
+	const filterIdRef = useRef(1);
 	const scrollRef = useRef<HTMLDivElement>(null);
 
 	const readOnly = meta.readOnly;
@@ -519,30 +633,53 @@ export function DataGrid({
 		return table.relations.filter((r) => r.cardinality === "many" || r.m2m);
 	}, [table]);
 
-	const dirtyCount = Object.keys(edits).length + newRows.length;
+	const dirtyCellCount = useMemo(
+		() =>
+			Object.values(edits).reduce(
+				(sum, rowEdit) => sum + Object.keys(rowEdit).length,
+				0,
+			),
+		[edits],
+	);
+	const dirtyRowCount = Object.keys(edits).length;
 
-	const setCellEdit = (key: string, col: string, value: unknown): void => {
+	const setCellEdit = useCallback(
+		(key: string, col: string, value: unknown): void => {
+			if (!table) return;
+			setEdits((prev) => {
+				const rowEdits = { ...(prev[key] ?? {}) };
+				const original = rows.find(
+					(r, i) => rowKeyFor(table, r, i) === key,
+				)?.[col];
+				if (valuesEqual(value, original)) delete rowEdits[col];
+				else rowEdits[col] = value;
+				const next = { ...prev };
+				if (Object.keys(rowEdits).length === 0) delete next[key];
+				else next[key] = rowEdits;
+				return next;
+			});
+		},
+		[rows, table],
+	);
+
+	const revertCellEdit = useCallback((key: string, col: string): void => {
 		setEdits((prev) => {
-			const rowEdits = { ...(prev[key] ?? {}) };
-			const original = rows.find(
-				(r, i) => rowKeyFor(mustTable(), r, i) === key,
-			)?.[col];
-			if (valuesEqual(value, original)) delete rowEdits[col];
-			else rowEdits[col] = value;
+			const rowEdits = prev[key];
+			if (!rowEdits || !(col in rowEdits)) return prev;
+			const nextRow = { ...rowEdits };
+			delete nextRow[col];
 			const next = { ...prev };
-			if (Object.keys(rowEdits).length === 0) delete next[key];
-			else next[key] = rowEdits;
+			if (Object.keys(nextRow).length === 0) delete next[key];
+			else next[key] = nextRow;
 			return next;
 		});
-	};
+	}, []);
 
 	const saveAll = useCallback(async (): Promise<void> => {
-		if (!table || dirtyCount === 0 || saveState.saving) return;
+		if (!table || dirtyRowCount === 0 || saveState.saving) return;
+		const count = dirtyCellCount;
 		setSaveState({ saving: true, error: null });
 		try {
-			for (const item of newRows) {
-				await api.create(accessor, { data: item.data });
-			}
 			for (const [key, data] of Object.entries(edits)) {
 				const original = rows.find(
 					(r, i) => rowKeyFor(table, r, i) === key,
@@ -557,8 +694,8 @@ export function DataGrid({
 				await api.update(accessor, { where: whereClause, data });
 			}
 			setEdits({});
-			setNewRows([]);
 			await fetchRows();
+			toast(`Saved ${count} change${count === 1 ? "" : "s"}`, "success");
 		} catch (err) {
 			setSaveState({
 				saving: false,
@@ -569,55 +706,227 @@ export function DataGrid({
 		setSaveState({ saving: false, error: null });
 	}, [
 		accessor,
-		dirtyCount,
+		dirtyCellCount,
+		dirtyRowCount,
 		edits,
 		fetchRows,
-		newRows,
 		rows,
 		saveState.saving,
 		table,
+		toast,
 	]);
+
+	const addQuickFilter = useCallback(
+		(col: StudioColumnMeta, value: unknown, exclude: boolean): void => {
+			const id = filterIdRef.current++;
+			const isNull = value === null || value === undefined;
+			const next: Filter = isNull
+				? {
+						id,
+						column: col.tsName,
+						op: exclude ? "isNotNull" : "isNull",
+						value: "",
+						not: false,
+						insensitive: false,
+					}
+				: {
+						id,
+						column: col.tsName,
+						op: "equals",
+						value: fullCellText(value),
+						not: exclude,
+						insensitive: false,
+					};
+			setFilters((prev) => [...prev, next]);
+			setSkip(0);
+			toast(`Filtered by ${filterChipLabel(next)}`);
+		},
+		[toast],
+	);
+
+	const copyCellText = useCallback(
+		(value: unknown, label?: string): void => {
+			void navigator.clipboard.writeText(fullCellText(value)).then(
+				() => toast(label ? `Copied ${label}` : "Copied to clipboard"),
+				() => toast("Clipboard copy failed", "error"),
+			);
+		},
+		[toast],
+	);
+
+	const navigateFromEditor = useCallback(
+		(rowIndex: number, colIndex: number, direction: "next" | "prev") => {
+			if (!table) return;
+			const step = direction === "next" ? 1 : -1;
+			let r = rowIndex;
+			let c = colIndex + step;
+			while (r >= 0 && r < rows.length) {
+				while (c >= 0 && c < columns.length) {
+					const col = columns[c];
+					const row = rows[r];
+					if (col && row && isColumnEditable(readOnly, table, col)) {
+						setFocusedCell({ rowIndex: r, colIndex: c });
+						setEditingCell({
+							key: rowKeyFor(table, row, r),
+							col: col.tsName,
+						});
+						return;
+					}
+					c += step;
+				}
+				r += step;
+				c = step > 0 ? 0 : columns.length - 1;
+			}
+			setEditingCell(null);
+		},
+		[columns, readOnly, rows, table],
+	);
+
+	const anyDialogOpen =
+		newRowOpen ||
+		bulkEditOpen ||
+		importOpen ||
+		confirmDelete !== null ||
+		sheetIndex !== null ||
+		fkPreview !== null;
 
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent): void => {
 			if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
 				e.preventDefault();
 				void saveAll();
+				return;
 			}
 			if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r") {
 				e.preventDefault();
 				void fetchRows();
+				return;
 			}
 			if (e.altKey && e.key.toLowerCase() === "n") {
 				e.preventDefault();
-				if (!readOnly) setNewRowOpen(true);
+				if (!readOnly) {
+					setDuplicateSeed(undefined);
+					setNewRowOpen(true);
+				}
+				return;
 			}
+
+			if (anyDialogOpen || editingCell || contextMenu) return;
+
+			const target = e.target as HTMLElement | null;
+			const tag = target?.tagName;
+			if (
+				tag === "INPUT" ||
+				tag === "TEXTAREA" ||
+				tag === "SELECT" ||
+				target?.isContentEditable
+			) {
+				return;
+			}
+
+			if (!focusedCell || !table) return;
+			const { rowIndex, colIndex } = focusedCell;
+			const row = rows[rowIndex];
+			const col = columns[colIndex];
+
 			if (e.key === "Escape") {
-				const target = e.target as HTMLElement | null;
-				const tag = target?.tagName;
-				if (
-					tag === "INPUT" ||
-					tag === "TEXTAREA" ||
-					tag === "SELECT" ||
-					editingCell
-				)
-					return;
-				setEdits({});
-				setNewRows([]);
-				setSaveState({ saving: false, error: null });
+				setFocusedCell(null);
+				return;
+			}
+			if (e.key === "ArrowDown") {
+				e.preventDefault();
+				setFocusedCell({
+					rowIndex: Math.min(rows.length - 1, rowIndex + 1),
+					colIndex,
+				});
+				return;
+			}
+			if (e.key === "ArrowUp") {
+				e.preventDefault();
+				setFocusedCell({
+					rowIndex: Math.max(0, rowIndex - 1),
+					colIndex,
+				});
+				return;
+			}
+			if (e.key === "ArrowRight") {
+				e.preventDefault();
+				setFocusedCell({
+					rowIndex,
+					colIndex: Math.min(columns.length - 1, colIndex + 1),
+				});
+				return;
+			}
+			if (e.key === "ArrowLeft") {
+				e.preventDefault();
+				setFocusedCell({
+					rowIndex,
+					colIndex: Math.max(0, colIndex - 1),
+				});
+				return;
+			}
+			if (!row || !col) return;
+
+			const key = rowKeyFor(table, row, rowIndex);
+			const rowEdits = edits[key] ?? {};
+			const currentValue =
+				rowEdits[col.tsName] !== undefined
+					? rowEdits[col.tsName]
+					: row[col.tsName];
+
+			if (e.key === "Enter" || e.key === "F2") {
+				if (isColumnEditable(readOnly, table, col)) {
+					e.preventDefault();
+					setEditingCell({ key, col: col.tsName });
+				}
+				return;
+			}
+			if (e.key === " ") {
+				e.preventDefault();
+				setSheetIndex(rowIndex);
+				return;
+			}
+			if (
+				(e.key === "Delete" || e.key === "Backspace") &&
+				isColumnEditable(readOnly, table, col) &&
+				col.nullable
+			) {
+				e.preventDefault();
+				if (currentValue !== null && currentValue !== undefined) {
+					setCellEdit(key, col.tsName, null);
+					toast(`Staged NULL for ${col.tsName} — ⌘S to save`);
+				}
+				return;
+			}
+			if (
+				(e.metaKey || e.ctrlKey) &&
+				e.key.toLowerCase() === "c" &&
+				!window.getSelection()?.toString()
+			) {
+				e.preventDefault();
+				copyCellText(currentValue, col.tsName);
 			}
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [saveAll, fetchRows, readOnly, editingCell]);
+	}, [
+		anyDialogOpen,
+		columns,
+		contextMenu,
+		copyCellText,
+		editingCell,
+		edits,
+		fetchRows,
+		focusedCell,
+		readOnly,
+		rows,
+		saveAll,
+		setCellEdit,
+		table,
+		toast,
+	]);
 
-	const deleteRows = async (keys: string[]): Promise<void> => {
-		if (
-			!window.confirm(
-				`Delete ${keys.length} row(s)? This cannot be undone.`,
-			)
-		)
-			return;
+	const executeDeleteRows = async (keys: string[]): Promise<void> => {
 		setSaveState({ saving: true, error: null });
 		try {
 			for (const key of keys) {
@@ -632,15 +941,51 @@ export function DataGrid({
 					);
 				await api.remove(accessor, { where: whereClause });
 			}
+			setConfirmDelete(null);
+			setSheetIndex(null);
 			await fetchRows();
+			toast(
+				`Deleted ${keys.length} row${keys.length === 1 ? "" : "s"}`,
+				"success",
+			);
 		} catch (err) {
 			setSaveState({
 				saving: false,
 				error: err instanceof Error ? err.message : String(err),
 			});
+			setConfirmDelete(null);
 			return;
 		}
 		setSaveState({ saving: false, error: null });
+	};
+
+	const executeBulkEdit = async (
+		colName: string,
+		value: unknown,
+	): Promise<void> => {
+		const keys = [...selected];
+		let updatedCount = 0;
+		for (const key of keys) {
+			const row = rows.find(
+				(r, i) => rowKeyFor(mustTable(), r, i) === key,
+			);
+			if (!row) continue;
+			const whereClause = uniqueWhereFor(mustTable(), row);
+			if (!whereClause)
+				throw new Error("A selected row has no unique key");
+			await api.update(accessor, {
+				where: whereClause,
+				data: { [colName]: value },
+			});
+			updatedCount++;
+		}
+		await fetchRows();
+		toast(
+			value === null
+				? `Set ${colName} to NULL on ${updatedCount} row${updatedCount === 1 ? "" : "s"}`
+				: `Updated ${colName} on ${updatedCount} row${updatedCount === 1 ? "" : "s"}`,
+			"success",
+		);
 	};
 
 	const toggleSort = (col: string, additive: boolean): void => {
@@ -660,7 +1005,23 @@ export function DataGrid({
 		allVisibleKeys.length > 0 &&
 		allVisibleKeys.every((k) => selected.has(k));
 
-	const copySelection = (format: "csv" | "md" | "json" | "sql"): void => {
+	const copySelectionJson = (): void => {
+		const picked = rows.filter((r, i) =>
+			selected.has(rowKeyFor(mustTable(), r, i)),
+		);
+		if (picked.length === 0) return;
+		void navigator.clipboard
+			.writeText(JSON.stringify(picked, null, 2))
+			.then(
+				() =>
+					toast(
+						`Copied ${picked.length} row${picked.length === 1 ? "" : "s"} as JSON`,
+					),
+				() => toast("Clipboard copy failed", "error"),
+			);
+	};
+
+	const downloadSelection = (format: "csv" | "md" | "json" | "sql"): void => {
 		const picked = rows.filter((r, i) =>
 			selected.has(rowKeyFor(mustTable(), r, i)),
 		);
@@ -679,7 +1040,7 @@ export function DataGrid({
 			const div = `| ${cols.map(() => "---").join(" | ")} |`;
 			const body = picked.map(
 				(r) =>
-					`| ${cols.map((c) => formatCell(r[c]).replaceAll("|", "\\|"))} |`,
+					`| ${cols.map((c) => formatCell(r[c]).replaceAll("|", "\\|")).join(" | ")} |`,
 			);
 			download(
 				`${accessor}.md`,
@@ -736,6 +1097,160 @@ export function DataGrid({
 	const page = Math.floor(skip / take) + 1;
 	const pageCount = Math.max(1, Math.ceil(total / take));
 
+	const contextMenuItems: ContextMenuItem[] = (() => {
+		if (!contextMenu) return [];
+		const row = rows[contextMenu.rowIndex];
+		const col = columns[contextMenu.colIndex];
+		if (!row || !col) return [];
+		const key = rowKeyFor(table, row, contextMenu.rowIndex);
+		const rowEdits = edits[key] ?? {};
+		const value =
+			rowEdits[col.tsName] !== undefined
+				? rowEdits[col.tsName]
+				: row[col.tsName];
+		const dirty = rowEdits[col.tsName] !== undefined;
+		const editable = isColumnEditable(readOnly, table, col);
+		const isNull = value === null || value === undefined;
+		const fkRel = table.relations.find(
+			(r) =>
+				r.fkColumn === col.tsName && r.cardinality === "one" && !r.m2m,
+		);
+
+		const items: ContextMenuItem[] = [];
+		if (fkRel && !isNull) {
+			items.push({
+				id: "fk-preview",
+				label: `Expand ${fkRel.targetAccessor} (${fkRel.name})`,
+				icon: <IconExpand />,
+				onSelect: () => {
+					setFkPreview({
+						row: { ...row, ...rowEdits },
+						relation: fkRel,
+						anchorRect: {
+							left: contextMenu.x,
+							top: contextMenu.y,
+							bottom: contextMenu.y,
+							right: contextMenu.x,
+						},
+					});
+				},
+			});
+			items.push({ type: "separator", id: "sep-fk" });
+		}
+		if (editable) {
+			items.push({
+				id: "edit",
+				label: `Edit ${col.tsName}`,
+				shortcut: "Enter",
+				icon: <IconEdit />,
+				onSelect: () => setEditingCell({ key, col: col.tsName }),
+			});
+			if (col.nullable) {
+				items.push({
+					id: "null",
+					label: "Set to NULL",
+					shortcut: "Del",
+					icon: <IconNull />,
+					disabled: isNull,
+					onSelect: () => {
+						setCellEdit(key, col.tsName, null);
+						toast(`Staged NULL for ${col.tsName} — ⌘S to save`);
+					},
+				});
+			}
+			if (isTextKind(col.kind) && value !== "") {
+				items.push({
+					id: "empty",
+					label: 'Set to "" (empty string)',
+					onSelect: () => {
+						setCellEdit(key, col.tsName, "");
+						toast(`Staged "" for ${col.tsName} — ⌘S to save`);
+					},
+				});
+			}
+			if (dirty) {
+				items.push({
+					id: "revert",
+					label: "Revert change",
+					icon: <IconUndo />,
+					onSelect: () => {
+						revertCellEdit(key, col.tsName);
+						toast(`Reverted ${col.tsName}`);
+					},
+				});
+			}
+			items.push({ type: "separator", id: "sep-edit" });
+		}
+
+		items.push(
+			{
+				id: "copy",
+				label: "Copy value",
+				shortcut: "⌘C",
+				icon: <IconCopy />,
+				onSelect: () => copyCellText(value, col.tsName),
+			},
+			{
+				id: "filter-eq",
+				label: isNull
+					? `Filter: ${col.tsName} IS NULL`
+					: `Filter by "${formatCell(value).slice(0, 24)}"`,
+				icon: <IconFilter />,
+				onSelect: () => addQuickFilter(col, value, false),
+			},
+			{
+				id: "filter-neq",
+				label: isNull
+					? `Filter: ${col.tsName} IS NOT NULL`
+					: `Exclude "${formatCell(value).slice(0, 24)}"`,
+				icon: <IconFilter />,
+				onSelect: () => addQuickFilter(col, value, true),
+			},
+			{ type: "separator", id: "sep-row" },
+			{
+				id: "inspect",
+				label: "Inspect / edit row",
+				shortcut: "Space",
+				icon: <IconExpand />,
+				onSelect: () => setSheetIndex(contextMenu.rowIndex),
+			},
+		);
+
+		if (!readOnly) {
+			items.push({
+				id: "duplicate",
+				label: "Duplicate row",
+				icon: <IconDuplicate />,
+				onSelect: () => {
+					setDuplicateSeed(
+						duplicateSeedFor(table, { ...row, ...rowEdits }),
+					);
+					setNewRowOpen(true);
+				},
+			});
+		}
+		if (!readOnly && table.mutable) {
+			items.push({
+				id: "delete",
+				label: "Delete row",
+				icon: <IconTrash />,
+				destructive: true,
+				onSelect: () => setConfirmDelete({ keys: [key] }),
+			});
+		}
+		return items;
+	})();
+
+	const activeSheetRow = sheetIndex !== null ? rows[sheetIndex] : undefined;
+	const activeSheetRowMerged =
+		activeSheetRow && sheetIndex !== null
+			? {
+					...activeSheetRow,
+					...(edits[rowKeyFor(table, activeSheetRow, sheetIndex)] ??
+						{}),
+				}
+			: null;
+
 	return (
 		<div className="flex h-full flex-col gap-2 p-3">
 			<div className="flex flex-wrap items-center gap-2">
@@ -767,8 +1282,32 @@ export function DataGrid({
 					<Button
 						variant={showFilters ? "secondary" : "outline"}
 						size="sm"
-						onClick={() => setShowFilters((v) => !v)}
+						onClick={() => {
+							setShowFilters((open) => {
+								const next = !open;
+								if (next && filters.length === 0) {
+									const first = table.columns[0];
+									if (first) {
+										const id = filterIdRef.current++;
+										setFilters([
+											{
+												id,
+												column: first.tsName,
+												op:
+													opsFor(first)[0] ??
+													"equals",
+												value: "",
+												not: false,
+												insensitive: false,
+											},
+										]);
+									}
+								}
+								return next;
+							});
+						}}
 					>
+						<IconFilter />
 						Filters
 						{filters.length > 0 ? ` (${filters.length})` : ""}
 					</Button>
@@ -777,19 +1316,81 @@ export function DataGrid({
 						size="sm"
 						onClick={() => void fetchRows()}
 					>
+						<IconRefresh />
 						Refresh
 					</Button>
-					{!readOnly && table.mutable !== false ? (
+					{!readOnly ? (
 						<Button
 							size="sm"
 							title="Alt+N"
-							onClick={() => setNewRowOpen(true)}
+							onClick={() => {
+								setDuplicateSeed(undefined);
+								setNewRowOpen(true);
+							}}
 						>
+							<IconPlus />
 							New row
 						</Button>
 					) : null}
 				</div>
 			</div>
+
+			{!showFilters &&
+			(filters.length > 0 || advancedWhere.trim().length > 0) ? (
+				<div className="flex flex-wrap items-center gap-1.5 text-xs">
+					<span className="text-muted-foreground">Active:</span>
+					{filters.map((f) => (
+						<span
+							key={f.id}
+							className="mono inline-flex items-center gap-1 rounded-full border border-border bg-secondary px-2 py-0.5 text-[11px]"
+						>
+							{filterChipLabel(f)}
+							<button
+								type="button"
+								className="ml-0.5 text-muted-foreground hover:text-foreground"
+								aria-label={`Remove filter ${f.column}`}
+								onClick={() => {
+									setFilters((prev) =>
+										prev.filter((x) => x.id !== f.id),
+									);
+									setSkip(0);
+								}}
+							>
+								<IconClose className="size-3" />
+							</button>
+						</span>
+					))}
+					{advancedWhere.trim().length > 0 ? (
+						<span className="mono inline-flex items-center gap-1 rounded-full border border-border bg-secondary px-2 py-0.5 text-[11px]">
+							where: {advancedWhere.slice(0, 40)}
+							{advancedWhere.length > 40 ? "…" : ""}
+							<button
+								type="button"
+								className="ml-0.5 text-muted-foreground hover:text-foreground"
+								aria-label="Clear advanced where"
+								onClick={() => {
+									handleAdvancedWhere("");
+									setSkip(0);
+								}}
+							>
+								<IconClose className="size-3" />
+							</button>
+						</span>
+					) : null}
+					<Button
+						variant="ghost"
+						size="sm"
+						className="h-6 px-2 text-[11px]"
+						onClick={() => {
+							setFilters([]);
+							handleAdvancedWhere("");
+							setSkip(0);
+						}}
+					>
+						Clear all
+					</Button>
+				</div>
+			) : null}
 
 			{showFilters ? (
 				<FilterPanel
@@ -800,11 +1401,12 @@ export function DataGrid({
 					advancedError={advancedError}
 					onAdd={() => {
 						const first = table.columns[0];
-						if (first)
+						if (first) {
+							const id = filterIdRef.current++;
 							setFilters((f) => [
 								...f,
 								{
-									id: filterId,
+									id,
 									column: first.tsName,
 									op: opsFor(first)[0] ?? "equals",
 									value: "",
@@ -812,23 +1414,35 @@ export function DataGrid({
 									insensitive: false,
 								},
 							]);
-						setFilterId((n) => n + 1);
+						}
 					}}
-					onChange={setFilters}
-					onMode={setFilterMode}
-					onAdvanced={handleAdvancedWhere}
+					onChange={(next) => {
+						setFilters(next);
+						setSkip(0);
+					}}
+					onMode={(m) => {
+						setFilterMode(m);
+						setSkip(0);
+					}}
+					onAdvanced={(v) => {
+						handleAdvancedWhere(v);
+						setSkip(0);
+					}}
 					onClear={() => {
 						setFilters([]);
 						handleAdvancedWhere("");
+						setSkip(0);
 					}}
 				/>
 			) : null}
 
-			{(dirtyCount > 0 || saveState.error) && (
+			{(dirtyRowCount > 0 || saveState.error) && (
 				<div className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm">
 					<span>
-						<strong>{dirtyCount}</strong> unsaved change
-						{dirtyCount === 1 ? "" : "s"}
+						<strong>{dirtyCellCount}</strong> unsaved cell edit
+						{dirtyCellCount === 1 ? "" : "s"} across{" "}
+						<strong>{dirtyRowCount}</strong> row
+						{dirtyRowCount === 1 ? "" : "s"}
 					</span>
 					{saveState.error ? (
 						<span className="text-xs text-destructive">
@@ -841,11 +1455,11 @@ export function DataGrid({
 							variant="outline"
 							onClick={() => {
 								setEdits({});
-								setNewRows([]);
 								setSaveState({ saving: false, error: null });
+								toast("Discarded unsaved changes");
 							}}
 						>
-							Discard (Esc)
+							Discard all
 						</Button>
 						<Button
 							size="sm"
@@ -864,12 +1478,13 @@ export function DataGrid({
 				</p>
 			) : null}
 
-			<div className="flex items-center gap-1.5 text-xs">
+			<div className="flex flex-wrap items-center gap-1.5 text-xs">
 				<Button
 					variant="outline"
 					size="sm"
 					onClick={() => setWrap((w) => !w)}
 				>
+					<IconWrap />
 					{wrap ? "Truncate" : "Wrap"}
 				</Button>
 				<ColumnMenu
@@ -883,39 +1498,58 @@ export function DataGrid({
 						<span className="text-muted-foreground">
 							{selected.size} selected
 						</span>
+						{!readOnly && table.mutable ? (
+							<Button
+								variant="secondary"
+								size="sm"
+								onClick={() => setBulkEditOpen(true)}
+							>
+								Bulk edit / NULL
+							</Button>
+						) : null}
 						<Button
 							variant="outline"
 							size="sm"
-							onClick={() => copySelection("csv")}
+							onClick={copySelectionJson}
 						>
-							Copy CSV
+							Copy JSON
+						</Button>
+						<span className="text-muted-foreground">Download:</span>
+						<Button
+							variant="outline"
+							size="sm"
+							onClick={() => downloadSelection("csv")}
+						>
+							CSV
 						</Button>
 						<Button
 							variant="outline"
 							size="sm"
-							onClick={() => copySelection("md")}
+							onClick={() => downloadSelection("md")}
 						>
 							MD
 						</Button>
 						<Button
 							variant="outline"
 							size="sm"
-							onClick={() => copySelection("json")}
+							onClick={() => downloadSelection("json")}
 						>
 							JSON
 						</Button>
 						<Button
 							variant="outline"
 							size="sm"
-							onClick={() => copySelection("sql")}
+							onClick={() => downloadSelection("sql")}
 						>
 							SQL
 						</Button>
-						{!readOnly ? (
+						{!readOnly && table.mutable ? (
 							<Button
 								variant="destructive"
 								size="sm"
-								onClick={() => void deleteRows([...selected])}
+								onClick={() =>
+									setConfirmDelete({ keys: [...selected] })
+								}
 							>
 								Delete
 							</Button>
@@ -954,6 +1588,7 @@ export function DataGrid({
 							})
 						}
 					>
+						<IconDownload />
 						Export
 					</Button>
 					{!readOnly ? (
@@ -962,6 +1597,7 @@ export function DataGrid({
 							size="sm"
 							onClick={() => setImportOpen(true)}
 						>
+							<IconUpload />
 							Import
 						</Button>
 					) : null}
@@ -1036,32 +1672,48 @@ export function DataGrid({
 										<span className="inline-flex items-center gap-1">
 											{col.tsName}
 											{col.hidden ? (
-												<span title="Hidden column (visible in Studio)">
-													🙈
+												<span
+													className="inline-flex"
+													title="Hidden column (visible in Studio)"
+												>
+													<IconHidden />
 												</span>
 											) : null}
 											{col.primary ? (
-												<span title="Primary key">
-													🔑
+												<span
+													className="inline-flex"
+													title="Primary key"
+												>
+													<IconKey />
 												</span>
 											) : null}
 											{col.unique && !col.primary ? (
-												<span title="Unique">◆</span>
-											) : null}
-											{col.generated ? (
-												<span title="Generated (serial/identity)">
-													⚙
+												<span
+													className="inline-flex"
+													title="Unique"
+												>
+													<IconUnique />
 												</span>
 											) : null}
-											{orderBy[col.tsName] === "asc"
-												? " ▲"
-												: orderBy[col.tsName] === "desc"
-													? " ▼"
-													: ""}
+											{col.generated ? (
+												<span
+													className="inline-flex"
+													title="Generated (serial/identity)"
+												>
+													<IconGenerated />
+												</span>
+											) : null}
+											{orderBy[col.tsName] === "asc" ? (
+												<IconArrowUp />
+											) : orderBy[col.tsName] ===
+												"desc" ? (
+												<IconArrowDown />
+											) : null}
 										</span>
 									</button>
 									<span className="ml-1 font-normal text-muted-foreground">
 										{col.kind}
+										{col.nullable ? "?" : ""}
 									</span>
 								</th>
 							))}
@@ -1070,30 +1722,41 @@ export function DataGrid({
 									key={rel.name}
 									className="border-b border-border px-2 py-1.5 text-left text-xs font-medium text-muted-foreground"
 								>
-									{rel.name} →
+									<span className="inline-flex items-center gap-1">
+										{rel.name}
+										<IconArrowRight />
+									</span>
 								</th>
 							))}
-							<th className="w-20 border-b border-border p-1.5" />
+							<th className="w-24 border-b border-border p-1.5 text-right text-xs font-medium text-muted-foreground">
+								Actions
+							</th>
 						</tr>
 					</thead>
 					<tbody>
-						{loading &&
-						rows.length === 0 &&
-						newRows.length === 0 ? (
+						{loading && rows.length === 0 ? (
 							<tr>
 								<td
-									colSpan={columns.length + 3}
+									colSpan={
+										columns.length +
+										relationColumns.length +
+										2
+									}
 									className="p-6 text-center"
 								>
 									<Spinner />
 								</td>
 							</tr>
 						) : null}
-						{!loading &&
-						rows.length === 0 &&
-						newRows.length === 0 ? (
+						{!loading && rows.length === 0 ? (
 							<tr>
-								<td colSpan={columns.length + 3}>
+								<td
+									colSpan={
+										columns.length +
+										relationColumns.length +
+										2
+									}
+								>
 									<Empty
 										title="No rows"
 										hint="Adjust filters or search, or create the first row."
@@ -1101,106 +1764,14 @@ export function DataGrid({
 								</td>
 							</tr>
 						) : null}
-						{newRows.map((item) => (
-							<tr
-								key={`new:${item.id}`}
-								className="border-b border-border bg-accent/30"
-							>
-								<td className="p-1.5 text-center">
-									<span className="text-[10px] text-muted-foreground">
-										new
-									</span>
-								</td>
-								{columns.map((col) => {
-									const value = item.data[col.tsName];
-									const isEditing =
-										editingCell?.key === `new:${item.id}` &&
-										editingCell?.col === col.tsName;
-									return (
-										<td
-											key={col.tsName}
-											className="max-w-72 px-2 py-1 align-top"
-											onDoubleClick={() => {
-												if (
-													!readOnly &&
-													!col.generated &&
-													!col.updatedAt
-												)
-													setEditingCell({
-														key: `new:${item.id}`,
-														col: col.tsName,
-													});
-											}}
-										>
-											{isEditing ? (
-												<CellEditor
-													column={col}
-													value={value}
-													onCommit={(v) => {
-														setNewRows((prev) =>
-															prev.map((row) =>
-																row.id ===
-																item.id
-																	? {
-																			...row,
-																			data: {
-																				...row.data,
-																				[col.tsName]:
-																					v,
-																			},
-																		}
-																	: row,
-															),
-														);
-														setEditingCell(null);
-													}}
-													onCancel={() =>
-														setEditingCell(null)
-													}
-												/>
-											) : (
-												<CellView
-													value={value}
-													column={col}
-													wrap={wrap}
-												/>
-											)}
-										</td>
-									);
-								})}
-								{relationColumns.map((rel) => (
-									<td
-										key={rel.name}
-										className="px-2 py-1 text-xs text-muted-foreground"
-									>
-										{rel.name}
-									</td>
-								))}
-								<td className="p-1.5 text-right">
-									<Button
-										variant="ghost"
-										size="sm"
-										title="Discard new row"
-										onClick={() =>
-											setNewRows((prev) =>
-												prev.filter(
-													(row) => row.id !== item.id,
-												),
-											)
-										}
-									>
-										🗑
-									</Button>
-								</td>
-							</tr>
-						))}
 						{(() => {
 							const items = rowVirtual.getVirtualItems();
 							const paddingTop = items[0]?.start ?? 0;
 							const last = items[items.length - 1];
 							const paddingBottom =
 								rowVirtual.getTotalSize() - (last?.end ?? 0);
-							const colSpan = columns.length + 3;
+							const colSpan =
+								columns.length + relationColumns.length + 2;
 							return (
 								<>
 									{paddingTop > 0 ? (
@@ -1237,25 +1808,8 @@ export function DataGrid({
 															? "bg-accent/30 hover:bg-accent/45"
 															: "hover:bg-secondary/60",
 												)}
-												onClick={() =>
-													setSheetRow({
-														row: {
-															...row,
-															...rowEdits,
-														},
-														index: virtual.index,
-													})
-												}
 											>
-												<td
-													className="p-1.5 text-center"
-													onClick={(e) =>
-														e.stopPropagation()
-													}
-													onKeyDown={(e) =>
-														e.stopPropagation()
-													}
-												>
+												<td className="p-1.5 text-center">
 													<input
 														type="checkbox"
 														checked={isSelected}
@@ -1284,7 +1838,7 @@ export function DataGrid({
 														aria-label="Select row"
 													/>
 												</td>
-												{columns.map((col) => {
+												{columns.map((col, colIdx) => {
 													const value =
 														rowEdits[col.tsName] !==
 														undefined
@@ -1309,6 +1863,11 @@ export function DataGrid({
 															key &&
 														editingCell?.col ===
 															col.tsName;
+													const isFocused =
+														focusedCell?.rowIndex ===
+															virtual.index &&
+														focusedCell?.colIndex ===
+															colIdx;
 													return (
 														<td
 															key={col.tsName}
@@ -1316,38 +1875,87 @@ export function DataGrid({
 																"max-w-72 px-2 py-1 align-top",
 																dirty &&
 																	"bg-accent",
+																isFocused &&
+																	!isEditing &&
+																	"grid-cell-focused",
 															)}
-															onClick={(e) =>
-																e.stopPropagation()
-															}
+															onClick={() => {
+																setFocusedCell({
+																	rowIndex:
+																		virtual.index,
+																	colIndex:
+																		colIdx,
+																});
+															}}
 															onKeyDown={(e) => {
-																e.stopPropagation();
 																if (
 																	e.key ===
 																		"Enter" &&
-																	!readOnly &&
-																	!col.generated &&
-																	!col.updatedAt
-																)
+																	!isEditing &&
+																	isColumnEditable(
+																		readOnly,
+																		table,
+																		col,
+																	)
+																) {
+																	setFocusedCell(
+																		{
+																			rowIndex:
+																				virtual.index,
+																			colIndex:
+																				colIdx,
+																		},
+																	);
 																	setEditingCell(
 																		{
 																			key,
 																			col: col.tsName,
 																		},
 																	);
+																}
+															}}
+															onContextMenu={(
+																e,
+															) => {
+																e.preventDefault();
+																setFocusedCell({
+																	rowIndex:
+																		virtual.index,
+																	colIndex:
+																		colIdx,
+																});
+																setContextMenu({
+																	x: e.clientX,
+																	y: e.clientY,
+																	rowIndex:
+																		virtual.index,
+																	colIndex:
+																		colIdx,
+																});
 															}}
 															onDoubleClick={() => {
 																if (
-																	!readOnly &&
-																	!col.generated &&
-																	!col.updatedAt
-																)
+																	isColumnEditable(
+																		readOnly,
+																		table,
+																		col,
+																	)
+																) {
+																	setFocusedCell(
+																		{
+																			rowIndex:
+																				virtual.index,
+																			colIndex:
+																				colIdx,
+																		},
+																	);
 																	setEditingCell(
 																		{
 																			key,
 																			col: col.tsName,
 																		},
 																	);
+																}
 															}}
 														>
 															{isEditing ? (
@@ -1373,6 +1981,15 @@ export function DataGrid({
 																			null,
 																		)
 																	}
+																	onNavigate={(
+																		dir,
+																	) =>
+																		navigateFromEditor(
+																			virtual.index,
+																			colIdx,
+																			dir,
+																		)
+																	}
 																/>
 															) : (
 																<span className="flex items-start gap-1">
@@ -1394,36 +2011,74 @@ export function DataGrid({
 																		null &&
 																	value !==
 																		undefined ? (
-																		<button
-																			type="button"
-																			title={`Open ${fkRel.targetAccessor}`}
-																			className="shrink-0 text-primary hover:underline"
-																			onClick={() => {
-																				const nav =
-																					navigationWhere(
-																						meta,
-																						table,
+																		<span className="inline-flex shrink-0 items-center gap-0.5">
+																			<button
+																				type="button"
+																				title={`Preview ${fkRel.targetAccessor} row in place`}
+																				aria-label={`Preview ${fkRel.targetAccessor}`}
+																				className="inline-flex items-center rounded p-0.5 text-primary hover:bg-accent"
+																				onClick={(
+																					e,
+																				) => {
+																					e.stopPropagation();
+																					const rect =
+																						e.currentTarget.getBoundingClientRect();
+																					setFkPreview(
 																						{
-																							...row,
-																							...rowEdits,
-																						},
-																						fkRel,
-																					);
-																				if (
-																					nav
-																				)
-																					navigate(
-																						tableLink(
-																							nav.accessor,
-																							{
-																								where: nav.where,
+																							row: {
+																								...row,
+																								...rowEdits,
 																							},
-																						),
+																							relation:
+																								fkRel,
+																							anchorRect:
+																								{
+																									left: rect.left,
+																									top: rect.top,
+																									bottom: rect.bottom,
+																									right: rect.right,
+																								},
+																						},
 																					);
-																			}}
-																		>
-																			→
-																		</button>
+																				}}
+																			>
+																				<IconEye />
+																			</button>
+																			<button
+																				type="button"
+																				title={`Open ${fkRel.targetAccessor} table`}
+																				aria-label={`Open ${fkRel.targetAccessor}`}
+																				className="inline-flex items-center rounded p-0.5 text-primary hover:bg-accent"
+																				onClick={(
+																					e,
+																				) => {
+																					e.stopPropagation();
+																					const nav =
+																						navigationWhere(
+																							meta,
+																							table,
+																							{
+																								...row,
+																								...rowEdits,
+																							},
+																							fkRel,
+																						);
+																					if (
+																						nav
+																					)
+																						navigate(
+																							tableLink(
+																								nav.accessor,
+																								{
+																									where: nav.where,
+																								},
+																							),
+																						);
+																				}}
+																			>
+																				<IconExternalLink />
+																			</button>
+																		</span>
 																	) : null}
 																</span>
 															)}
@@ -1434,16 +2089,10 @@ export function DataGrid({
 													<td
 														key={rel.name}
 														className="px-2 py-1 align-top"
-														onClick={(e) =>
-															e.stopPropagation()
-														}
-														onKeyDown={(e) =>
-															e.stopPropagation()
-														}
 													>
 														<button
 															type="button"
-															className="text-xs text-primary hover:underline"
+															className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
 															onClick={() => {
 																const nav =
 																	navigationWhere(
@@ -1465,39 +2114,80 @@ export function DataGrid({
 																		),
 																	);
 																else
-																	window.alert(
+																	toast(
 																		"Row has no usable key for this relation",
+																		"error",
 																	);
 															}}
 														>
-															View →
+															View
+															<IconArrowRight />
 														</button>
 													</td>
 												))}
-												<td
-													className="p-1.5 text-right"
-													onClick={(e) =>
-														e.stopPropagation()
-													}
-													onKeyDown={(e) =>
-														e.stopPropagation()
-													}
-												>
-													{!readOnly &&
-													table.mutable ? (
+												<td className="p-1 text-right whitespace-nowrap">
+													<span className="inline-flex items-center gap-0.5">
 														<Button
 															variant="ghost"
 															size="sm"
-															title="Delete row"
+															className="h-6 px-1.5 text-muted-foreground hover:text-foreground"
+															title="Inspect / edit row (Space)"
+															aria-label="Inspect row"
 															onClick={() =>
-																void deleteRows(
-																	[key],
+																setSheetIndex(
+																	virtual.index,
 																)
 															}
 														>
-															🗑
+															<IconExpand />
 														</Button>
-													) : null}
+														{!readOnly ? (
+															<Button
+																variant="ghost"
+																size="sm"
+																className="h-6 px-1.5 text-muted-foreground hover:text-foreground"
+																title="Duplicate row"
+																aria-label="Duplicate row"
+																onClick={() => {
+																	setDuplicateSeed(
+																		duplicateSeedFor(
+																			table,
+																			{
+																				...row,
+																				...rowEdits,
+																			},
+																		),
+																	);
+																	setNewRowOpen(
+																		true,
+																	);
+																}}
+															>
+																<IconDuplicate />
+															</Button>
+														) : null}
+														{!readOnly &&
+														table.mutable ? (
+															<Button
+																variant="ghost"
+																size="sm"
+																className="h-6 px-1.5 text-muted-foreground hover:text-destructive"
+																title="Delete row"
+																aria-label="Delete row"
+																onClick={() =>
+																	setConfirmDelete(
+																		{
+																			keys: [
+																				key,
+																			],
+																		},
+																	)
+																}
+															>
+																<IconTrash />
+															</Button>
+														) : null}
+													</span>
 												</td>
 											</tr>
 										);
@@ -1521,14 +2211,15 @@ export function DataGrid({
 				</table>
 			</div>
 
-			<div className="flex items-center gap-2 text-xs">
+			<div className="flex flex-wrap items-center gap-2 text-xs">
 				<Button
 					variant="outline"
 					size="sm"
 					disabled={skip === 0}
 					onClick={() => setSkip((s) => Math.max(0, s - take))}
 				>
-					← Prev
+					<IconArrowLeft />
+					Prev
 				</Button>
 				<span>
 					Page {page} of {pageCount}
@@ -1539,7 +2230,8 @@ export function DataGrid({
 					disabled={skip + take >= total}
 					onClick={() => setSkip((s) => s + take)}
 				>
-					Next →
+					Next
+					<IconArrowRight />
 				</Button>
 				<Select
 					value={String(take)}
@@ -1555,23 +2247,60 @@ export function DataGrid({
 					))}
 				</Select>
 				<span className="text-muted-foreground">
-					Double-click a cell to edit • ⌘S saves • Esc discards via
-					the banner
+					Right-click cell for actions • Del sets NULL • Enter edits •
+					Tab moves next • Space inspects • ⌘S saves
 				</span>
 			</div>
+
+			{contextMenu && contextMenuItems.length > 0 ? (
+				<ContextMenu
+					x={contextMenu.x}
+					y={contextMenu.y}
+					items={contextMenuItems}
+					onClose={() => setContextMenu(null)}
+				/>
+			) : null}
+
+			{fkPreview ? (
+				<FkPopover
+					meta={meta}
+					sourceTable={table}
+					row={fkPreview.row}
+					relation={fkPreview.relation}
+					anchorRect={fkPreview.anchorRect}
+					onClose={() => setFkPreview(null)}
+				/>
+			) : null}
 
 			<NewRowDialog
 				open={newRowOpen}
 				table={table}
-				onClose={() => setNewRowOpen(false)}
-				onCreate={async (data) => {
-					setNewRows((prev) => [
-						...prev,
-						{ id: crypto.randomUUID(), data },
-					]);
+				{...(duplicateSeed !== undefined
+					? { initialData: duplicateSeed }
+					: {})}
+				onClose={() => {
 					setNewRowOpen(false);
+					setDuplicateSeed(undefined);
+				}}
+				onCreate={async (data, keepOpen) => {
+					await api.create(accessor, { data });
+					await fetchRows();
+					toast("Row created", "success");
+					if (!keepOpen) {
+						setNewRowOpen(false);
+						setDuplicateSeed(undefined);
+					}
 				}}
 			/>
+
+			<BulkEditDialog
+				open={bulkEditOpen}
+				table={table}
+				count={selected.size}
+				onClose={() => setBulkEditOpen(false)}
+				onApply={executeBulkEdit}
+			/>
+
 			<ImportDialog
 				open={importOpen}
 				accessor={accessor}
@@ -1579,17 +2308,62 @@ export function DataGrid({
 				onDone={() => {
 					setImportOpen(false);
 					void fetchRows();
+					toast("Import completed", "success");
 				}}
 			/>
-			{sheetRow ? (
+
+			<ConfirmDialog
+				open={confirmDelete !== null}
+				title="Delete rows"
+				message={
+					confirmDelete
+						? `Delete ${confirmDelete.keys.length} row${confirmDelete.keys.length === 1 ? "" : "s"}? This cannot be undone.`
+						: ""
+				}
+				confirmLabel="Delete"
+				destructive
+				busy={saveState.saving}
+				onConfirm={() => {
+					if (confirmDelete)
+						void executeDeleteRows(confirmDelete.keys);
+				}}
+				onCancel={() => setConfirmDelete(null)}
+			/>
+
+			{activeSheetRowMerged && sheetIndex !== null ? (
 				<RowSheet
 					meta={meta}
 					table={table}
-					row={sheetRow.row}
-					onClose={() => setSheetRow(null)}
-					onChanged={() => {
-						setSheetRow(null);
-						void fetchRows();
+					row={activeSheetRowMerged}
+					rowLabel={`Row ${skip + sheetIndex + 1} of ${total}`}
+					onClose={() => setSheetIndex(null)}
+					{...(sheetIndex > 0
+						? { onPrev: () => setSheetIndex(sheetIndex - 1) }
+						: {})}
+					{...(sheetIndex < rows.length - 1
+						? { onNext: () => setSheetIndex(sheetIndex + 1) }
+						: {})}
+					onDuplicate={(r) => {
+						setSheetIndex(null);
+						setDuplicateSeed(duplicateSeedFor(table, r));
+						setNewRowOpen(true);
+					}}
+					onDelete={(r) => {
+						const k = rowKeyFor(table, r, sheetIndex);
+						setConfirmDelete({ keys: [k] });
+					}}
+					onChanged={(updatedRow) => {
+						if (updatedRow) {
+							setRows((prev) =>
+								prev.map((r, i) =>
+									i === sheetIndex
+										? { ...r, ...updatedRow }
+										: r,
+								),
+							);
+						} else {
+							void fetchRows();
+						}
 					}}
 				/>
 			) : null}
@@ -1609,14 +2383,35 @@ function ColumnMenu({
 	onReorder: (o: string[] | null) => void;
 }): React.JSX.Element {
 	const [open, setOpen] = useState(false);
+	const ref = useRef<HTMLSpanElement>(null);
+
+	useEffect(() => {
+		if (!open) return;
+		const onMouseDown = (e: MouseEvent): void => {
+			if (ref.current && !ref.current.contains(e.target as Node))
+				setOpen(false);
+		};
+		const onKey = (e: KeyboardEvent): void => {
+			if (e.key === "Escape") setOpen(false);
+		};
+		window.addEventListener("mousedown", onMouseDown);
+		window.addEventListener("keydown", onKey);
+		return () => {
+			window.removeEventListener("mousedown", onMouseDown);
+			window.removeEventListener("keydown", onKey);
+		};
+	}, [open]);
+
 	return (
-		<span className="relative">
+		<span ref={ref} className="relative">
 			<Button
 				variant="outline"
 				size="sm"
 				onClick={() => setOpen((v) => !v)}
 			>
+				<IconColumns />
 				Columns
+				{hidden.length > 0 ? ` (${hidden.length} hidden)` : ""}
 			</Button>
 			{open ? (
 				<span className="studio-overlay absolute left-0 top-8 z-20 flex max-h-72 w-56 flex-col gap-1 overflow-auto rounded-md border border-border bg-popover p-2">
@@ -1673,30 +2468,75 @@ function FilterPanel(props: {
 	onClear: () => void;
 }): React.JSX.Element {
 	const { table, filters } = props;
+	const [showAdvanced, setShowAdvanced] = useState(
+		() => props.advancedWhere.trim().length > 0,
+	);
+
 	return (
-		<div className="flex flex-col gap-2 rounded-md border border-border bg-card p-3">
-			<div className="flex items-center gap-2">
-				<span className="text-xs font-medium">Match</span>
-				<Select
-					value={props.mode}
-					onChange={(e) =>
-						props.onMode(e.target.value as "AND" | "OR")
-					}
-				>
-					<option value="AND">ALL (AND)</option>
-					<option value="OR">ANY (OR)</option>
-				</Select>
+		<div className="flex flex-col gap-2.5 rounded-md border border-border bg-card p-3">
+			<div className="flex flex-wrap items-center gap-2">
+				<span className="text-xs font-semibold">Filters</span>
+				{filters.length > 1 ? (
+					<Select
+						className="h-7 text-xs"
+						value={props.mode}
+						onChange={(e) =>
+							props.onMode(e.target.value as "AND" | "OR")
+						}
+					>
+						<option value="AND">Match all filters</option>
+						<option value="OR">Match any filter</option>
+					</Select>
+				) : null}
 				<Button variant="outline" size="sm" onClick={props.onAdd}>
-					+ Add filter
+					<IconPlus />
+					Add filter
 				</Button>
-				<div className="ml-auto">
-					<Button variant="ghost" size="sm" onClick={props.onClear}>
-						Clear
+				<div className="ml-auto flex items-center gap-1">
+					<Button
+						variant={showAdvanced ? "secondary" : "ghost"}
+						size="sm"
+						onClick={() => setShowAdvanced((v) => !v)}
+					>
+						<IconCode />
+						Advanced JSON
 					</Button>
+					{filters.length > 0 ||
+					props.advancedWhere.trim().length > 0 ? (
+						<Button
+							variant="ghost"
+							size="sm"
+							onClick={props.onClear}
+						>
+							Clear all
+						</Button>
+					) : null}
 				</div>
 			</div>
+			{filters.length === 0 ? (
+				<p className="text-xs text-muted-foreground">
+					No filters yet — click <strong>Add filter</strong> to narrow
+					down rows.
+				</p>
+			) : null}
 			{filters.map((f) => {
 				const column = table.columns.find((c) => c.tsName === f.column);
+				const enums = column ? enumValues(column) : null;
+				const needsValue = f.op !== "isNull" && f.op !== "isNotNull";
+				const isListOp =
+					f.op === "in" || f.op === "hasEvery" || f.op === "hasSome";
+				const inputType =
+					column &&
+					["int", "serial", "real", "double"].includes(column.kind) &&
+					!isListOp
+						? "number"
+						: column?.kind === "date"
+							? "date"
+							: column?.kind === "time"
+								? "time"
+								: column?.kind === "timestamp"
+									? "datetime-local"
+									: "text";
 				return (
 					<div
 						key={f.id}
@@ -1704,24 +2544,30 @@ function FilterPanel(props: {
 					>
 						<Select
 							value={f.column}
-							onChange={(e) =>
+							onChange={(e) => {
+								const nextCol = table.columns.find(
+									(c) => c.tsName === e.target.value,
+								);
 								props.onChange(
 									filters.map((x) =>
 										x.id === f.id
 											? {
 													...x,
 													column: e.target.value,
-													op: "equals",
+													op: nextCol
+														? (opsFor(nextCol)[0] ??
+															"equals")
+														: "equals",
 													value: "",
 												}
 											: x,
 									),
-								)
-							}
+								);
+							}}
 						>
 							{table.columns.map((c) => (
 								<option key={c.tsName} value={c.tsName}>
-									{c.tsName} ({c.kind})
+									{c.tsName}
 								</option>
 							))}
 						</Select>
@@ -1740,31 +2586,82 @@ function FilterPanel(props: {
 							{(column ? opsFor(column) : ["equals"]).map(
 								(op) => (
 									<option key={op} value={op}>
-										{op}
+										{FILTER_OP_LABELS[op] ?? op}
 									</option>
 								),
 							)}
 						</Select>
-						{f.op !== "isNull" && f.op !== "isNotNull" ? (
-							<Input
-								className="w-56"
-								placeholder="value…"
-								value={f.value}
-								onChange={(e) =>
-									props.onChange(
-										filters.map((x) =>
-											x.id === f.id
-												? {
-														...x,
-														value: e.target.value,
-													}
-												: x,
-										),
-									)
-								}
-							/>
+						{needsValue ? (
+							column?.kind === "bool" && f.op === "equals" ? (
+								<Select
+									value={f.value}
+									onChange={(e) =>
+										props.onChange(
+											filters.map((x) =>
+												x.id === f.id
+													? {
+															...x,
+															value: e.target
+																.value,
+														}
+													: x,
+											),
+										)
+									}
+								>
+									<option value="">Choose…</option>
+									<option value="true">true</option>
+									<option value="false">false</option>
+								</Select>
+							) : enums && f.op === "equals" ? (
+								<Select
+									value={f.value}
+									onChange={(e) =>
+										props.onChange(
+											filters.map((x) =>
+												x.id === f.id
+													? {
+															...x,
+															value: e.target
+																.value,
+														}
+													: x,
+											),
+										)
+									}
+								>
+									<option value="">Choose…</option>
+									{enums.map((ev) => (
+										<option key={ev} value={ev}>
+											{ev}
+										</option>
+									))}
+								</Select>
+							) : (
+								<Input
+									type={inputType}
+									className="w-56"
+									placeholder={
+										isListOp ? "a, b, c" : "Type a value…"
+									}
+									value={f.value}
+									onChange={(e) =>
+										props.onChange(
+											filters.map((x) =>
+												x.id === f.id
+													? {
+															...x,
+															value: e.target
+																.value,
+														}
+													: x,
+											),
+										)
+									}
+								/>
+							)
 						) : null}
-						<label className="flex items-center gap-1 text-xs">
+						<label className="flex items-center gap-1 text-xs text-muted-foreground">
 							<input
 								type="checkbox"
 								checked={f.not}
@@ -1781,7 +2678,7 @@ function FilterPanel(props: {
 									)
 								}
 							/>
-							NOT
+							Exclude
 						</label>
 						{column &&
 						isTextKind(column.kind) &&
@@ -1792,7 +2689,7 @@ function FilterPanel(props: {
 							"equals",
 							"search",
 						].includes(f.op) ? (
-							<label className="flex items-center gap-1 text-xs">
+							<label className="flex items-center gap-1 text-xs text-muted-foreground">
 								<input
 									type="checkbox"
 									checked={f.insensitive}
@@ -1811,284 +2708,41 @@ function FilterPanel(props: {
 										)
 									}
 								/>
-								insensitive
+								Ignore case
 							</label>
 						) : null}
 						<Button
 							variant="ghost"
 							size="sm"
+							aria-label="Remove filter"
 							onClick={() =>
 								props.onChange(
 									filters.filter((x) => x.id !== f.id),
 								)
 							}
 						>
-							✕
+							<IconClose />
 						</Button>
 					</div>
 				);
 			})}
-			<Field label="Advanced where (JSON, AND-ed with the pills above)">
-				<Textarea
-					rows={2}
-					placeholder='{"posts": {"some": {"published": true}}} or {"OR": [...]}'
-					value={props.advancedWhere}
-					onChange={(e) => props.onAdvanced(e.target.value)}
-				/>
-			</Field>
-			{props.advancedError ? (
-				<span className="text-xs text-destructive">
-					{props.advancedError}
-				</span>
+			{showAdvanced ? (
+				<>
+					<Field label="Advanced JSON filter (combined with filters above)">
+						<Textarea
+							rows={2}
+							placeholder='{"posts": {"some": {"published": true}}} or {"OR": [...]}'
+							value={props.advancedWhere}
+							onChange={(e) => props.onAdvanced(e.target.value)}
+						/>
+					</Field>
+					{props.advancedError ? (
+						<span className="text-xs text-destructive">
+							{props.advancedError}
+						</span>
+					) : null}
+				</>
 			) : null}
 		</div>
-	);
-}
-
-function NewRowDialog({
-	open,
-	table,
-	onClose,
-	onCreate,
-}: {
-	open: boolean;
-	table: StudioTableMeta;
-	onClose: () => void;
-	onCreate: (data: Record<string, unknown>) => Promise<void>;
-}): React.JSX.Element {
-	const editable = table.columns.filter((c) => !c.generated && !c.updatedAt);
-	const [data, setData] = useState<Record<string, unknown>>({});
-	const [saving, setSaving] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	useEffect(() => {
-		if (open) {
-			setData({});
-			setError(null);
-		}
-	}, [open]);
-	return (
-		<Dialog
-			open={open}
-			onClose={onClose}
-			title={`New ${table.accessor} row`}
-			wide
-		>
-			<div className="flex flex-col gap-3">
-				{editable.map((col) => (
-					<div key={col.tsName} className="flex flex-col gap-1">
-						<span className="mono text-xs font-medium">
-							{col.tsName}{" "}
-							<span className="font-normal text-muted-foreground">
-								({col.kind}
-								{col.nullable ? ", nullable" : ""}
-								{col.defaultNow ? ", default now" : ""})
-							</span>
-						</span>
-						<InlineCreateEditor
-							key={col.tsName}
-							column={col}
-							value={data[col.tsName]}
-							onChange={(v) =>
-								setData((prev) => {
-									const next = { ...prev };
-									if (v === undefined)
-										delete next[col.tsName];
-									else next[col.tsName] = v;
-									return next;
-								})
-							}
-						/>
-					</div>
-				))}
-				{error ? (
-					<span className="text-xs text-destructive">{error}</span>
-				) : null}
-				<div className="flex justify-end gap-2">
-					<Button variant="outline" onClick={onClose}>
-						Cancel
-					</Button>
-					<Button
-						disabled={saving}
-						onClick={() => {
-							setSaving(true);
-							setError(null);
-							onCreate(data)
-								.catch((err: unknown) => {
-									setError(
-										err instanceof StudioApiError
-											? `${err.code}: ${err.message}`
-											: err instanceof Error
-												? err.message
-												: String(err),
-									);
-								})
-								.finally(() => setSaving(false));
-						}}
-					>
-						{saving ? "Creating…" : "Create"}
-					</Button>
-				</div>
-			</div>
-		</Dialog>
-	);
-}
-
-function InlineCreateEditor({
-	column,
-	value,
-	onChange,
-}: {
-	column: StudioColumnMeta;
-	value: unknown;
-	onChange: (v: unknown) => void;
-}): React.JSX.Element {
-	const [text, setText] = useState("");
-	if (column.kind === "bool") {
-		return (
-			<Select
-				value={value === true ? "true" : value === false ? "false" : ""}
-				onChange={(e) =>
-					onChange(
-						e.target.value === ""
-							? undefined
-							: e.target.value === "true",
-					)
-				}
-			>
-				<option value="">— (default)</option>
-				<option value="true">true</option>
-				<option value="false">false</option>
-			</Select>
-		);
-	}
-	return (
-		<Input
-			placeholder={
-				column.nullable ? "NULL (leave empty)" : `${column.kind}…`
-			}
-			value={typeof value === "string" ? value : (text ?? "")}
-			onChange={(e) => {
-				setText(e.target.value);
-				onChange(e.target.value === "" ? undefined : e.target.value);
-			}}
-		/>
-	);
-}
-
-function ImportDialog({
-	open,
-	accessor,
-	onClose,
-	onDone,
-}: {
-	open: boolean;
-	accessor: string;
-	onClose: () => void;
-	onDone: () => void;
-}): React.JSX.Element {
-	const [tab, setTab] = useState<"csv" | "json">("csv");
-	const [text, setText] = useState("");
-	const [skipDuplicates, setSkipDuplicates] = useState(false);
-	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState<string | null>(null);
-	const [result, setResult] = useState<number | null>(null);
-	return (
-		<Dialog
-			open={open}
-			onClose={onClose}
-			title={`Import into ${accessor}`}
-			wide
-		>
-			<div className="flex flex-col gap-2">
-				<div className="flex gap-1 text-xs">
-					<Button
-						variant={tab === "csv" ? "secondary" : "ghost"}
-						size="sm"
-						onClick={() => setTab("csv")}
-					>
-						CSV (header row)
-					</Button>
-					<Button
-						variant={tab === "json" ? "secondary" : "ghost"}
-						size="sm"
-						onClick={() => setTab("json")}
-					>
-						JSON array
-					</Button>
-				</div>
-				<Textarea
-					rows={10}
-					placeholder={
-						tab === "csv"
-							? "email,name\n"
-							: '[{"email": "a@b.com"}]'
-					}
-					value={text}
-					onChange={(e) => setText(e.target.value)}
-				/>
-				<label className="flex items-center gap-2 text-xs">
-					<input
-						type="checkbox"
-						checked={skipDuplicates}
-						onChange={(e) => setSkipDuplicates(e.target.checked)}
-					/>
-					Skip duplicate keys (ON CONFLICT DO NOTHING)
-				</label>
-				{error ? (
-					<span className="text-xs text-destructive">{error}</span>
-				) : null}
-				{result !== null ? (
-					<span className="text-xs text-muted-foreground">
-						Imported {result} row(s).
-					</span>
-				) : null}
-				<div className="flex justify-end gap-2">
-					<Button variant="outline" onClick={onClose}>
-						Close
-					</Button>
-					<Button
-						disabled={busy || !text.trim()}
-						onClick={() => {
-							setBusy(true);
-							setError(null);
-							const body =
-								tab === "csv"
-									? { accessor, csv: text, skipDuplicates }
-									: (() => {
-											try {
-												return {
-													accessor,
-													rows: JSON.parse(
-														text,
-													) as unknown,
-													skipDuplicates,
-												};
-											} catch {
-												setError("Invalid JSON");
-												setBusy(false);
-												return null;
-											}
-										})();
-							if (!body) return;
-							api.importRows(body)
-								.then((r) => {
-									setResult(r.count);
-									onDone();
-								})
-								.catch((err: unknown) =>
-									setError(
-										err instanceof Error
-											? err.message
-											: String(err),
-									),
-								)
-								.finally(() => setBusy(false));
-						}}
-					>
-						{busy ? "Importing…" : "Import"}
-					</Button>
-				</div>
-			</div>
-		</Dialog>
 	);
 }
