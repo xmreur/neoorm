@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.5
+
+### Changed
+
+- Overhauled NeoORM Studio UX (`neoorm studio`):
+  - One-click **`NULL`** actions on every nullable cell editor, `Delete`/`Backspace` shortcut on focused cells, right-click **Set to NULL**, one-click **`Set NULL`** in the row inspector, and **Bulk edit / NULL** for selected rows, with `""` kept distinct from `NULL` on nullable text columns.
+  - Right-click cell context menu (Edit, Set NULL, Set `""`, Revert change, Copy, Filter/Exclude by value, Inspect, Duplicate, Delete) and spreadsheet keyboard navigation (Arrow keys, `Enter`/`F2`, `Tab`/`Shift+Tab`, `⌘C`, `Space`, safe `Escape`).
+  - In-place FK preview popover in the data grid and inline expandable FK preview in `RowSheet`, plus persistent `RowSheet` editing with Prev/Next row navigation.
+  - Visual Query Builder on the Query page (plain-English actions, type-aware filters, clickable relation/column/groupBy/aggregate chips, presets, and a JSON toggle) and plain-English, type-aware search filters in the Data tab.
+  - Replaced emoji and unicode glyphs across Studio with `lucide-react` icons and added non-blocking toast notifications.
+
+### Fixed
+
+- Studio "Copy TypeScript" now omits the `.js` import extension and formats generated queries with clean 2-space indentation.
+
 ## 0.10.4
 
 ### Added
