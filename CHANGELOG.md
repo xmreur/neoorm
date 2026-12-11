@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1
+
+### Fixed
+
+- Incremental migrations on PostgreSQL, MySQL, and MariaDB now emit DDL in dependency phases — schema moves/table renames and FK drops, `DROP TABLE`, structural table/column/index alters, `CREATE TABLE` + indexes, and finally all `ADD CONSTRAINT ... FOREIGN KEY` statements — so adding a foreign key on an existing table to a newly created, renamed, or altered table succeeds in a single migration (including `db push` and `down.sql`).
+
 ## 0.11.0
 
 ### Added
