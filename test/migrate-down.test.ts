@@ -153,6 +153,86 @@ describe("buildDownSql", () => {
 		expect(usersDrop).toBeGreaterThan(postsDrop);
 	});
 
+	it("orders foreign key drops and recreated tables cleanly in down.sql", () => {
+		const withoutDevices = manifest({
+			users: table("users", "users", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+			]),
+			sessions: table("sessions", "sessions", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+				col("userId", "user_id", {
+					kind: "fk",
+					fkTarget: "users.id",
+					nullable: false,
+				}),
+			]),
+		});
+		const withDevices = manifest({
+			users: manifestTableFromRecord(withoutDevices.tables, "users"),
+			sessions: table("sessions", "sessions", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+				col("userId", "user_id", {
+					kind: "fk",
+					fkTarget: "users.id",
+					nullable: false,
+				}),
+				col("deviceId", "device_id", {
+					kind: "fk",
+					fkTarget: "devices.id",
+					unique: true,
+				}),
+			]),
+			devices: table("devices", "devices", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+				col("userId", "user_id", {
+					kind: "fk",
+					fkTarget: "users.id",
+					nullable: false,
+				}),
+			]),
+		});
+
+		const downAdding = buildDownSql(withoutDevices, withDevices);
+		const dropFk = downAdding.findIndex((s) =>
+			s.includes(
+				'ALTER TABLE "sessions" DROP CONSTRAINT "sessions_device_id_fkey"',
+			),
+		);
+		const dropDevices = downAdding.findIndex((s) =>
+			s.includes('DROP TABLE "devices"'),
+		);
+		expect(dropFk).toBeGreaterThanOrEqual(0);
+		expect(dropDevices).toBeGreaterThan(dropFk);
+
+		const downRemoving = buildDownSql(withDevices, withoutDevices);
+		const createDevices = downRemoving.findIndex((s) =>
+			s.includes('CREATE TABLE "devices"'),
+		);
+		const addFk = downRemoving.findIndex((s) =>
+			s.includes(
+				'ALTER TABLE "sessions" ADD CONSTRAINT "sessions_device_id_fkey" FOREIGN KEY ("device_id") REFERENCES "devices"("id")',
+			),
+		);
+		expect(createDevices).toBeGreaterThanOrEqual(0);
+		expect(addFk).toBeGreaterThan(createDevices);
+	});
+
 	it("drops all objects for an initial migration", () => {
 		const next = manifest({
 			users: table("users", "users", [

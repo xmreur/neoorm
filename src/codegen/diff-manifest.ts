@@ -215,14 +215,13 @@ function orderTablesByForeignKeys(
 	return mode === "childrenFirst" ? ordered.reverse() : ordered;
 }
 
-function emitCreatedTablesSql(
+function emitCreateTablesWithoutForeignKeys(
 	tables: ManifestTable[],
 	dialect: Dialect,
 	manifest?: Manifest,
 ): string[] {
 	const isSqlite = dialect.name === "sqlite";
 	const sql: string[] = [];
-	tables = orderTablesByForeignKeys(tables, "parentsFirst");
 
 	for (const table of tables) {
 		sql.push(
@@ -236,18 +235,40 @@ function emitCreatedTablesSql(
 		}
 	}
 
-	if (!isSqlite) {
-		for (const table of tables) {
-			for (const col of fkColumns(table)) {
-				sql.push(dialect.emitAddForeignKey(table, col));
-			}
-			for (const fk of table.foreignKeys ?? []) {
-				sql.push(dialect.emitAddTableForeignKey(table, fk));
-			}
+	return sql;
+}
+
+function emitCreatedTableForeignKeys(
+	tables: ManifestTable[],
+	dialect: Dialect,
+): string[] {
+	if (dialect.name === "sqlite") {
+		return [];
+	}
+
+	const sql: string[] = [];
+	for (const table of tables) {
+		for (const col of fkColumns(table)) {
+			sql.push(dialect.emitAddForeignKey(table, col));
+		}
+		for (const fk of table.foreignKeys ?? []) {
+			sql.push(dialect.emitAddTableForeignKey(table, fk));
 		}
 	}
 
 	return sql;
+}
+
+function emitCreatedTablesSql(
+	tables: ManifestTable[],
+	dialect: Dialect,
+	manifest?: Manifest,
+): string[] {
+	const ordered = orderTablesByForeignKeys(tables, "parentsFirst");
+	return [
+		...emitCreateTablesWithoutForeignKeys(ordered, dialect, manifest),
+		...emitCreatedTableForeignKeys(ordered, dialect),
+	];
 }
 
 function indexSqlName(table: ManifestTable, index: ManifestIndex): string {
@@ -994,6 +1015,94 @@ function stripDestructiveFromDiff(
 	return hasChanges ? stripped : null;
 }
 
+type AlterDiffPhases = {
+	preDrop: TableDiff | null;
+	structural: TableDiff | null;
+	addFks: TableDiff | null;
+};
+
+function splitAlterDiffPhases(
+	diff: TableDiff,
+	manifest?: Manifest,
+): AlterDiffPhases {
+	const resolvedManifest = diff.manifest ?? manifest;
+	const fkDrops: FkChange[] = [];
+	const fkAdds: FkChange[] = [];
+	for (const change of diff.fkChanges ?? []) {
+		if (change.drop !== undefined) {
+			fkDrops.push({
+				column: change.column,
+				...(change.columns ? { columns: change.columns } : {}),
+				drop: change.drop,
+			});
+		}
+		if (change.add !== undefined) {
+			fkAdds.push({
+				column: change.column,
+				...(change.columns ? { columns: change.columns } : {}),
+				add: change.add,
+			});
+		}
+	}
+
+	const hasPreDrop =
+		diff.moveFromSchema !== undefined ||
+		diff.renameFromSqlName !== undefined ||
+		fkDrops.length > 0;
+	const preDrop: TableDiff | null = hasPreDrop
+		? {
+				table: diff.table,
+				...(resolvedManifest ? { manifest: resolvedManifest } : {}),
+				...(diff.moveFromSchema
+					? { moveFromSchema: diff.moveFromSchema }
+					: {}),
+				...(diff.renameFromSqlName
+					? { renameFromSqlName: diff.renameFromSqlName }
+					: {}),
+				...(fkDrops.length > 0 ? { fkChanges: fkDrops } : {}),
+			}
+		: null;
+
+	const hasStructural =
+		(diff.renameIndexes?.length ?? 0) > 0 ||
+		(diff.dropIndexes?.length ?? 0) > 0 ||
+		(diff.dropColumns?.length ?? 0) > 0 ||
+		(diff.renameColumns?.length ?? 0) > 0 ||
+		(diff.addColumns?.length ?? 0) > 0 ||
+		(diff.alterColumns?.length ?? 0) > 0 ||
+		(diff.addIndexes?.length ?? 0) > 0;
+	const structural: TableDiff | null = hasStructural
+		? {
+				table: diff.table,
+				...(resolvedManifest ? { manifest: resolvedManifest } : {}),
+				...(diff.renameIndexes
+					? { renameIndexes: diff.renameIndexes }
+					: {}),
+				...(diff.dropIndexes ? { dropIndexes: diff.dropIndexes } : {}),
+				...(diff.dropColumns ? { dropColumns: diff.dropColumns } : {}),
+				...(diff.renameColumns
+					? { renameColumns: diff.renameColumns }
+					: {}),
+				...(diff.addColumns ? { addColumns: diff.addColumns } : {}),
+				...(diff.alterColumns
+					? { alterColumns: diff.alterColumns }
+					: {}),
+				...(diff.addIndexes ? { addIndexes: diff.addIndexes } : {}),
+			}
+		: null;
+
+	const addFks: TableDiff | null =
+		fkAdds.length > 0
+			? {
+					table: diff.table,
+					...(resolvedManifest ? { manifest: resolvedManifest } : {}),
+					fkChanges: fkAdds,
+				}
+			: null;
+
+	return { preDrop, structural, addFks };
+}
+
 export function buildMigrationSql(
 	tableDiffs: TableDiff[],
 	extensions: string[] = [],
@@ -1053,24 +1162,80 @@ export function buildMigrationSql(
 	const dropDiffs = tableDiffs.filter((d) => d.drop);
 	const createDiffs = tableDiffs.filter((d) => d.create);
 
-	for (const diff of alterDiffs) {
-		sql.push(...dialect.emitAlterTable(diff.table, diff));
-	}
+	if (dialect.name === "sqlite") {
+		for (const diff of alterDiffs) {
+			sql.push(...dialect.emitAlterTable(diff.table, diff));
+		}
 
-	for (const table of orderTablesByForeignKeys(
-		dropDiffs.map((diff) => diff.table),
-		"childrenFirst",
-	)) {
-		sql.push(dialect.emitDropTable(table));
-	}
+		for (const table of orderTablesByForeignKeys(
+			dropDiffs.map((diff) => diff.table),
+			"childrenFirst",
+		)) {
+			sql.push(dialect.emitDropTable(table));
+		}
 
-	sql.push(
-		...emitCreatedTablesSql(
+		sql.push(
+			...emitCreatedTablesSql(
+				createDiffs.map((diff) => diff.table),
+				dialect,
+				manifest,
+			),
+		);
+	} else {
+		const phasedAlters = alterDiffs.map((diff) =>
+			splitAlterDiffPhases(diff, manifest),
+		);
+		const orderedCreatedTables = orderTablesByForeignKeys(
 			createDiffs.map((diff) => diff.table),
-			dialect,
-			manifest,
-		),
-	);
+			"parentsFirst",
+		);
+
+		for (const phase of phasedAlters) {
+			if (phase.preDrop) {
+				sql.push(
+					...dialect.emitAlterTable(
+						phase.preDrop.table,
+						phase.preDrop,
+					),
+				);
+			}
+		}
+
+		for (const table of orderTablesByForeignKeys(
+			dropDiffs.map((diff) => diff.table),
+			"childrenFirst",
+		)) {
+			sql.push(dialect.emitDropTable(table));
+		}
+
+		for (const phase of phasedAlters) {
+			if (phase.structural) {
+				sql.push(
+					...dialect.emitAlterTable(
+						phase.structural.table,
+						phase.structural,
+					),
+				);
+			}
+		}
+
+		sql.push(
+			...emitCreateTablesWithoutForeignKeys(
+				orderedCreatedTables,
+				dialect,
+				manifest,
+			),
+		);
+
+		for (const phase of phasedAlters) {
+			if (phase.addFks) {
+				sql.push(
+					...dialect.emitAlterTable(phase.addFks.table, phase.addFks),
+				);
+			}
+		}
+		sql.push(...emitCreatedTableForeignKeys(orderedCreatedTables, dialect));
+	}
 
 	for (const name of enumDdl?.dropTypes ?? []) {
 		const statement = dialect.emitDropEnumType(

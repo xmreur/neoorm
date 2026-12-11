@@ -1,10 +1,15 @@
+import { DatabaseSync } from "node:sqlite";
 import {
 	defineSchema,
 	table as defineTable,
 	enumType,
+	fk,
 	id,
 	index,
+	inet,
 	text,
+	timestamp,
+	uuid,
 } from "neoorm/schema";
 import { describe, expect, it } from "vitest";
 import {
@@ -15,6 +20,7 @@ import {
 	resolveMigrationSql,
 } from "../src/codegen/diff-manifest.js";
 import { schemaToManifest } from "../src/codegen/schema-to-manifest.js";
+import { mariadbDialect } from "../src/dialect/mariadb.js";
 import { mysqlDialect } from "../src/dialect/mysql.js";
 import {
 	applySchemaToManifest,
@@ -26,6 +32,11 @@ import type {
 	ManifestColumn,
 	ManifestTable,
 } from "../src/dialect/types.js";
+import { applySql } from "../src/migrate/runner.js";
+import {
+	type SqliteDatabaseLike,
+	sqliteClient,
+} from "../src/runtime/driver.js";
 import { manifestTableFromRecord } from "./helpers/manifest.js";
 
 function col(
@@ -274,6 +285,472 @@ describe("diffManifest", () => {
 		);
 		expect(incAddFk).toBeGreaterThan(incCreatePosts);
 		expect(incAddFk).toBeGreaterThan(incCreateUsers);
+	});
+
+	it("creates newly referenced tables before adding foreign keys from altered tables", () => {
+		const prevPg = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().index().onDelete("cascade"),
+					tokenHash: text().notNull().unique(),
+					expiresAt: timestamp().notNull().index(),
+					createdAt: timestamp().notNull().defaultNow(),
+					lastUsedAt: timestamp().notNull().defaultNow(),
+					revokedAt: timestamp().hidden(),
+				}),
+			}),
+		);
+		const nextPg = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().index().onDelete("cascade"),
+					tokenHash: text().notNull().unique(),
+					expiresAt: timestamp().notNull().index(),
+					createdAt: timestamp().notNull().defaultNow(),
+					lastUsedAt: timestamp().notNull().defaultNow(),
+					revokedAt: timestamp().hidden(),
+					deviceId: fk("devices").unique(),
+					ipAddress: inet(),
+					countryCode: text().maxLength(4),
+					city: text().maxLength(100),
+				}),
+				devices: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+					deviceName: text().maxLength(100),
+					deviceType: text().maxLength(30),
+					manufactured: text().maxLength(50),
+					model: text().maxLength(100),
+					osName: text().maxLength(50),
+					osVersion: text().maxLength(50),
+					appVersion: text().maxLength(30),
+					createdAt: timestamp().notNull().defaultNow(),
+					lastSeenAt: timestamp().notNull().defaultNow(),
+				}),
+			}),
+		);
+
+		const pgDiff = diffManifest(prevPg, nextPg, postgresDialect);
+		const pgAddDeviceCol = pgDiff.sql.findIndex((s) =>
+			s.includes('ALTER TABLE "sessions" ADD COLUMN "device_id"'),
+		);
+		const pgCreateDevices = pgDiff.sql.findIndex((s) =>
+			s.includes('CREATE TABLE "devices"'),
+		);
+		const pgAddSessionFk = pgDiff.sql.findIndex((s) =>
+			s.includes(
+				'ALTER TABLE "sessions" ADD CONSTRAINT "sessions_device_id_fkey" FOREIGN KEY ("device_id") REFERENCES "devices"("id")',
+			),
+		);
+		const pgAddDeviceFk = pgDiff.sql.findIndex((s) =>
+			s.includes(
+				'ALTER TABLE "devices" ADD CONSTRAINT "devices_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE',
+			),
+		);
+		expect(pgAddDeviceCol).toBeGreaterThanOrEqual(0);
+		expect(pgCreateDevices).toBeGreaterThanOrEqual(0);
+		expect(pgAddSessionFk).toBeGreaterThan(pgAddDeviceCol);
+		expect(pgAddSessionFk).toBeGreaterThan(pgCreateDevices);
+		expect(pgAddDeviceFk).toBeGreaterThan(pgCreateDevices);
+
+		const prevCrossDialect = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+				}),
+			}),
+		);
+		const nextCrossDialect = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+					deviceId: fk("devices").unique(),
+					countryCode: text().maxLength(4),
+				}),
+				devices: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+					deviceName: text().maxLength(100),
+				}),
+			}),
+		);
+
+		for (const dialect of [mysqlDialect, mariadbDialect]) {
+			const diff = diffManifest(
+				prevCrossDialect,
+				nextCrossDialect,
+				dialect,
+			);
+			const addCol = diff.sql.findIndex((s) =>
+				s.includes("ALTER TABLE `sessions` ADD COLUMN `device_id`"),
+			);
+			const createDevices = diff.sql.findIndex((s) =>
+				s.includes("CREATE TABLE `devices`"),
+			);
+			const addSessionFk = diff.sql.findIndex((s) =>
+				s.includes(
+					"ALTER TABLE `sessions` ADD CONSTRAINT `sessions_device_id_fkey` FOREIGN KEY (`device_id`) REFERENCES `devices`(`id`)",
+				),
+			);
+			const addDeviceFk = diff.sql.findIndex((s) =>
+				s.includes(
+					"ALTER TABLE `devices` ADD CONSTRAINT `devices_user_id_fkey` FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON DELETE CASCADE",
+				),
+			);
+			expect(addCol).toBeGreaterThanOrEqual(0);
+			expect(createDevices).toBeGreaterThanOrEqual(0);
+			expect(addSessionFk).toBeGreaterThan(addCol);
+			expect(addSessionFk).toBeGreaterThan(createDevices);
+			expect(addDeviceFk).toBeGreaterThan(createDevices);
+		}
+	});
+
+	it("defers composite foreign keys from altered tables until newly created tables exist", () => {
+		const prev = manifest({
+			memberships: table("memberships", "memberships", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const next = manifest({
+			memberships: table(
+				"memberships",
+				"memberships",
+				[
+					col("id", "id", {
+						kind: "id",
+						primary: true,
+						nullable: false,
+					}),
+					col("tenantId", "tenant_id", { kind: "id" }),
+					col("orgId", "org_id", { kind: "id" }),
+				],
+				{
+					foreignKeys: [
+						{
+							name: "memberships_org_fkey",
+							columns: ["tenant_id", "org_id"],
+							targetTable: "orgs",
+							targetColumns: ["tenant_id", "id"],
+						},
+					],
+				},
+			),
+			orgs: table(
+				"orgs",
+				"orgs",
+				[
+					col("tenantId", "tenant_id", {
+						kind: "id",
+						primary: true,
+						nullable: false,
+					}),
+					col("id", "id", {
+						kind: "id",
+						primary: true,
+						nullable: false,
+					}),
+				],
+				{ primaryKey: ["tenant_id", "id"] },
+			),
+		});
+
+		const { sql } = diffManifest(prev, next, postgresDialect);
+		const createOrgs = sql.findIndex((s) =>
+			s.includes('CREATE TABLE "orgs"'),
+		);
+		const addFk = sql.findIndex((s) =>
+			s.includes('ADD CONSTRAINT "memberships_org_fkey"'),
+		);
+		expect(createOrgs).toBeGreaterThanOrEqual(0);
+		expect(addFk).toBeGreaterThan(createOrgs);
+	});
+
+	it("drops old FKs before dropping removed tables and creates new tables before adding new FKs", () => {
+		const prev = manifest({
+			oldDevices: table("oldDevices", "old_devices", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+			]),
+			sessions: table("sessions", "sessions", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+				col("deviceId", "device_id", {
+					kind: "fk",
+					fkTarget: "old_devices.id",
+					fkConstraintName: "sessions_device_id_fkey",
+				}),
+			]),
+		});
+		const next = manifest({
+			sessions: table("sessions", "sessions", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+				col("deviceId", "device_id", {
+					kind: "fk",
+					fkTarget: "devices.id",
+					fkConstraintName: "sessions_device_id_fkey",
+				}),
+			]),
+			devices: table("devices", "devices", [
+				col("id", "id", {
+					kind: "uuid",
+					primary: true,
+					nullable: false,
+				}),
+			]),
+		});
+
+		for (const dialect of [postgresDialect, mysqlDialect, mariadbDialect]) {
+			const { sql } = diffManifest(prev, next, dialect);
+			const dropFk = sql.findIndex(
+				(s) =>
+					s.includes("sessions_device_id_fkey") &&
+					(s.includes("DROP CONSTRAINT") ||
+						s.includes("DROP FOREIGN KEY")),
+			);
+			const dropOld = sql.findIndex(
+				(s) => s.includes("DROP TABLE") && s.includes("old_devices"),
+			);
+			const createNew = sql.findIndex(
+				(s) => s.includes("CREATE TABLE") && s.includes("devices"),
+			);
+			const addFk = sql.findIndex(
+				(s) =>
+					s.includes("ADD CONSTRAINT") &&
+					s.includes("sessions_device_id_fkey") &&
+					s.includes("devices"),
+			);
+			expect(dropFk).toBeGreaterThanOrEqual(0);
+			expect(dropOld).toBeGreaterThan(dropFk);
+			expect(createNew).toBeGreaterThan(dropOld);
+			expect(addFk).toBeGreaterThan(createNew);
+		}
+	});
+
+	it("drops removed child tables before dropping referenced columns on surviving parent tables", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("code", "code", { unique: true }),
+			]),
+			legacyOrders: table("legacyOrders", "legacy_orders", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("userCode", "user_code", {
+					kind: "fk",
+					fkTarget: "users.code",
+				}),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+
+		const { sql } = diffManifest(prev, next, postgresDialect);
+		const dropLegacy = sql.findIndex((s) =>
+			s.includes('DROP TABLE "legacy_orders"'),
+		);
+		const dropCode = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "users" DROP COLUMN "code"'),
+		);
+		expect(dropLegacy).toBeGreaterThanOrEqual(0);
+		expect(dropCode).toBeGreaterThan(dropLegacy);
+	});
+
+	it("defers FKs referencing tables renamed or given unique columns later in the manifest", () => {
+		const prev = manifest({
+			invites: table("invites", "invites", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+			accounts: table("accounts", "accounts", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const next = manifest({
+			invites: table("invites", "invites", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("userEmail", "user_email", {
+					kind: "fk",
+					fkTarget: "users.email",
+				}),
+			]),
+			accounts: table("accounts", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("email", "email", { unique: true }),
+			]),
+		});
+
+		const { sql } = diffManifest(prev, next, postgresDialect);
+		const renameTable = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "accounts" RENAME TO "users"'),
+		);
+		const addEmail = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "users" ADD COLUMN "email"'),
+		);
+		const addInviteFk = sql.findIndex((s) =>
+			s.includes(
+				'ALTER TABLE "invites" ADD CONSTRAINT "invites_user_email_fkey" FOREIGN KEY ("user_email") REFERENCES "users"("email")',
+			),
+		);
+		expect(renameTable).toBeGreaterThanOrEqual(0);
+		expect(addEmail).toBeGreaterThan(renameTable);
+		expect(addInviteFk).toBeGreaterThan(addEmail);
+	});
+
+	it("handles mutual foreign keys between an altered table and a newly created table", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("primaryDeviceId", "primary_device_id", {
+					kind: "fk",
+					fkTarget: "devices.id",
+				}),
+			]),
+			devices: table("devices", "devices", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("userId", "user_id", {
+					kind: "fk",
+					fkTarget: "users.id",
+					nullable: false,
+				}),
+			]),
+		});
+
+		const { sql } = diffManifest(prev, next, postgresDialect);
+		const addPrimaryDeviceCol = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "users" ADD COLUMN "primary_device_id"'),
+		);
+		const createDevices = sql.findIndex((s) =>
+			s.includes('CREATE TABLE "devices"'),
+		);
+		const addUserFk = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "users" ADD CONSTRAINT'),
+		);
+		const addDeviceFk = sql.findIndex((s) =>
+			s.includes('ALTER TABLE "devices" ADD CONSTRAINT'),
+		);
+		expect(addPrimaryDeviceCol).toBeGreaterThanOrEqual(0);
+		expect(createDevices).toBeGreaterThanOrEqual(0);
+		expect(addUserFk).toBeGreaterThan(addPrimaryDeviceCol);
+		expect(addUserFk).toBeGreaterThan(createDevices);
+		expect(addDeviceFk).toBeGreaterThan(createDevices);
+	});
+
+	it("preserves phased FK ordering in resolveMigrationSql and executes cleanly on SQLite", async () => {
+		const prev = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+					legacy: text(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+				}),
+			}),
+		);
+		const next = schemaToManifest(
+			defineSchema({
+				users: defineTable({
+					id: uuid().primary(),
+				}),
+				sessions: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+					deviceId: fk("devices").unique(),
+				}),
+				devices: defineTable({
+					id: uuid().primary(),
+					userId: fk("users").notNull().onDelete("cascade"),
+				}),
+			}),
+		);
+
+		const pgDiff = diffManifest(prev, next, postgresDialect);
+		for (const acceptDataLoss of [false, true]) {
+			const resolved = resolveMigrationSql(
+				pgDiff,
+				prev,
+				next,
+				acceptDataLoss,
+				postgresDialect,
+			);
+			const createDevices = resolved.sql.findIndex((s) =>
+				s.includes('CREATE TABLE "devices"'),
+			);
+			const addSessionFk = resolved.sql.findIndex((s) =>
+				s.includes('ADD CONSTRAINT "sessions_device_id_fkey"'),
+			);
+			expect(createDevices).toBeGreaterThanOrEqual(0);
+			expect(addSessionFk).toBeGreaterThan(createDevices);
+		}
+
+		const db = new DatabaseSync(":memory:");
+		const client = sqliteClient(db as unknown as SqliteDatabaseLike);
+		try {
+			await client.query("PRAGMA foreign_keys = ON");
+			const initial = diffManifest(null, prev, sqliteDialect);
+			await applySql(client, initial.sql, {}, sqliteDialect);
+			await client.query('INSERT INTO "users" ("id") VALUES ($1)', [
+				"u-1",
+			]);
+			await client.query(
+				'INSERT INTO "sessions" ("id", "user_id") VALUES ($1, $2)',
+				["s-1", "u-1"],
+			);
+
+			const incremental = diffManifest(prev, next, sqliteDialect);
+			await applySql(client, incremental.sql, {}, sqliteDialect);
+
+			await expect(
+				client.query(
+					'INSERT INTO "sessions" ("id", "user_id", "device_id") VALUES ($1, $2, $3)',
+					["s-2", "u-1", "missing-device"],
+				),
+			).rejects.toThrow();
+
+			await client.query(
+				'INSERT INTO "devices" ("id", "user_id") VALUES ($1, $2)',
+				["d-1", "u-1"],
+			);
+			await client.query(
+				'INSERT INTO "sessions" ("id", "user_id", "device_id") VALUES ($1, $2, $3)',
+				["s-2", "u-1", "d-1"],
+			);
+		} finally {
+			await client.close();
+		}
 	});
 
 	it("detects new tables", () => {
