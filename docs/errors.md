@@ -13,34 +13,43 @@ NeoOrm surfaces structured errors with dialect-agnostic codes, optional subclass
 
 - **`NeoOrmError`** — base class for all NeoOrm errors
 - **`NeoOrmSchemaError`** — schema compilation (`neoorm generate`) or migration failures
-- **`NeoOrmQueryError`** — query builder mistakes (compile phase) or database runtime failures
-- **Constraint subclasses** — `UniqueViolationError`, `ForeignKeyViolationError`, `NotNullViolationError`, `CheckViolationError`, `InvalidInputError`, `SchemaDriftError`
-- **`QueryCompileError`** — compile-time query builder mistakes (`phase: "compile"`)
+- **`NeoOrmQueryError`** — database runtime failures that do not have a more specific subclass (`empty_returning`, and an enriched but unclassified driver failure)
+- **`NeoOrmCompileError`** — compile-time query builder mistakes (`phase: "compile"`)
+- **`NeoOrmConflictError`** — unique constraint violations
+- **`NeoOrmForeignKeyError`** — foreign key violations (`action` is `missing`, `referenced`, or `unknown`)
+- **`NeoOrmNotNullError`** — not-null violations
+- **`NeoOrmCheckError`** — check constraint violations
+- **`NeoOrmInputError`** — invalid input or type mismatch
+- **`NeoOrmDriftError`** — missing table or column (`relation_not_found`, `column_not_found`)
+- **`NeoOrmConnectionError`** — `$connect` failed
 - **`NeoOrmDriverError`** — unclassified driver/SQL failures (`driver_error`)
 
-Every error exposes **`err.code`** (typed string) and **`err.context`** with `detail`, `suggestions`, and optional table/column metadata.
+Every error exposes **`err.code`**. Query errors also expose the facts needed to handle them: `err.table`, `err.column`, `err.detail`, `err.suggestions`, and the fields that apply to that failure. `NeoOrmConflictError` and `NeoOrmForeignKeyError` expose **`err.fields`** (`column`, `sqlName`, and `value` when the driver sent one). `fields[].value` is driver text and is omitted when the dialect did not send it (SQLite unique and not-null failures, MySQL foreign keys). NeoOrm does not load the existing row.
 
 ```ts
 import {
-  UniqueViolationError,
-  ForeignKeyViolationError,
+  NeoOrmConflictError,
+  NeoOrmForeignKeyError,
+  NeoOrmNotNullError,
   NeoOrmQueryError,
   QueryErrorCode,
-  isUniqueViolation,
+  isNeoOrmConflict,
 } from "neoorm";
 
 try {
   await db.users.create({ data: { email: "a@b.com" } });
 } catch (err) {
-  if (err instanceof UniqueViolationError) {
-    return { status: 409, column: err.context.columnTsName };
+  if (err instanceof NeoOrmConflictError) {
+    return { status: 409, table: err.table, fields: err.fields };
   }
-  if (err instanceof ForeignKeyViolationError) {
-    return { status: 400 };
+  if (err instanceof NeoOrmForeignKeyError) {
+    return { status: 400, table: err.referencedTable, action: err.action };
+  }
+  if (err instanceof NeoOrmNotNullError) {
+    return { status: 400, column: err.column };
   }
   if (err instanceof NeoOrmQueryError) {
     switch (err.code) {
-      case QueryErrorCode.not_null_violation:
       case QueryErrorCode.invalid_input:
         return { status: 400 };
       default:
@@ -51,7 +60,7 @@ try {
 }
 ```
 
-Type guards (`isUniqueViolation`, `isQueryCompileError`, `isNeoOrmError`, …) are exported for bundle-boundary safety.
+Type guards (`isNeoOrmConflict`, `isNeoOrmCompile`, `isNeoOrmError`, …) are exported for bundle-boundary safety.
 
 ## Query error codes
 
@@ -59,28 +68,28 @@ Codes are **dialect-agnostic** — the same `unique_violation` code is used for 
 
 | Code | Subclass | Typical HTTP | When |
 |------|----------|--------------|------|
-| `unique_violation` | `UniqueViolationError` | 409 | Duplicate unique key |
-| `foreign_key_violation` | `ForeignKeyViolationError` | 400 | Missing parent row |
-| `not_null_violation` | `NotNullViolationError` | 400 | Required column null |
-| `check_violation` | `CheckViolationError` | 400 | Check/enum rejected |
-| `invalid_input` | `InvalidInputError` | 400 | Type mismatch (PG `22P02`) |
-| `relation_not_found` | `SchemaDriftError` | 500 | Table missing (PG `42P01`) |
-| `column_not_found` | `SchemaDriftError` | 500 | Column missing (PG `42703`) |
-| `empty_returning` | — | 500 | INSERT … RETURNING returned no row |
-| `connection_error` | — | 503 | `$connect` failed |
+| `unique_violation` | `NeoOrmConflictError` | 409 | Duplicate unique key |
+| `foreign_key_violation` | `NeoOrmForeignKeyError` | 400 | Missing parent row, or a parent row is still referenced |
+| `not_null_violation` | `NeoOrmNotNullError` | 400 | Required column null |
+| `check_violation` | `NeoOrmCheckError` | 400 | Check/enum rejected |
+| `invalid_input` | `NeoOrmInputError` | 400 | Type mismatch (PG `22P02`) |
+| `relation_not_found` | `NeoOrmDriftError` | 500 | Table missing (PG `42P01`) |
+| `column_not_found` | `NeoOrmDriftError` | 500 | Column missing (PG `42703`) |
+| `empty_returning` | `NeoOrmQueryError` | 500 | INSERT … RETURNING returned no row |
+| `connection_error` | `NeoOrmConnectionError` | 503 | `$connect` failed |
 | `driver_error` | `NeoOrmDriverError` | 500 | Unclassified driver/SQL failure |
-| `unknown_table` | `QueryCompileError` | 400 | Bad table accessor |
-| `unknown_column` | `QueryCompileError` | 400 | Bad column in where/select/omit/groupBy |
-| `unknown_relation` | `QueryCompileError` | 400 | Bad relation name on `with` or nested writes |
-| `invalid_args` | `QueryCompileError` | 400 | Unsupported where/having operator |
-| `invalid_nested_write` | `QueryCompileError` | 400 | Relation field is not a pure nested write bag |
-| `invalid_cursor` | `QueryCompileError` | 400 | Malformed or mismatched pagination cursor |
-| `unique_where_invalid` | `QueryCompileError` | 400 | unique where is not unique, or uses filter operators |
-| `where_required` | `QueryCompileError` | 400 | update/delete missing where |
-| `missing_primary_key` | `QueryCompileError` | 400 | Table or RETURNING row is missing a primary key |
-| `unsupported_operation` | `QueryCompileError` | 400 | Operator not supported on this dialect (e.g. SQLite `search`) |
+| `unknown_table` | `NeoOrmCompileError` | 400 | Bad table accessor |
+| `unknown_column` | `NeoOrmCompileError` | 400 | Bad column in where/select/omit/groupBy |
+| `unknown_relation` | `NeoOrmCompileError` | 400 | Bad relation name on `with` or nested writes |
+| `invalid_args` | `NeoOrmCompileError` | 400 | Unsupported where/having operator |
+| `invalid_nested_write` | `NeoOrmCompileError` | 400 | Relation field is not a pure nested write bag |
+| `invalid_cursor` | `NeoOrmCompileError` | 400 | Malformed or mismatched pagination cursor |
+| `unique_where_invalid` | `NeoOrmCompileError` | 400 | unique where is not unique, or uses filter operators |
+| `where_required` | `NeoOrmCompileError` | 400 | update/delete missing where |
+| `missing_primary_key` | `NeoOrmCompileError` | 400 | Table or RETURNING row is missing a primary key |
+| `unsupported_operation` | `NeoOrmCompileError` | 400 | Operator not supported on this dialect (e.g. SQLite `search`) |
 
-PostgreSQL SQLSTATE is preserved on `err.context.pgCode` when available.
+The driver code is preserved on `err.driverCode` when available (a PostgreSQL SQLSTATE or a MySQL `ER_*` code).
 
 `findUnique` / `findFirst` return `null` when no row is found — they do not throw a not-found error.
 

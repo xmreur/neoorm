@@ -1,6 +1,6 @@
 import { postgresDialect } from "../../dialect/postgres.js";
 import { compileError } from "../compile-error.js";
-import { isUniqueViolation } from "../errors.js";
+import { isNeoOrmConflict } from "../errors.js";
 import type { Executor } from "../executor.js";
 import {
 	buildFindOrCreateQuery,
@@ -195,7 +195,7 @@ async function findOrCreateWithoutReturning(
 			{ mapped: true, relationsLoaded: Boolean(args.with) },
 		);
 	} catch (err) {
-		if (!isUniqueViolation(err)) {
+		if (!isNeoOrmConflict(err)) {
 			throw err;
 		}
 		const retry = await findMany(

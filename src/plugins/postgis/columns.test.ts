@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ManifestColumn } from "../../dialect/types.js";
-import { InvalidInputError, NeoOrmSchemaError } from "../../runtime/errors.js";
+import { NeoOrmInputError, NeoOrmSchemaError } from "../../runtime/errors.js";
 import {
 	geography,
 	geographyType,
@@ -153,14 +153,14 @@ describe("PostGIS GeoJSON parsing", () => {
 		expect(geoJsonFromValue(obj, col)).toBe(obj);
 	});
 
-	it("wraps corrupt JSON in InvalidInputError instead of SyntaxError", () => {
+	it("wraps corrupt JSON in NeoOrmInputError instead of SyntaxError", () => {
 		let caught: unknown;
 		try {
 			geoJsonFromValue("not-json{{{", col);
 		} catch (err) {
 			caught = err;
 		}
-		expect(caught).toBeInstanceOf(InvalidInputError);
+		expect(caught).toBeInstanceOf(NeoOrmInputError);
 		expect(caught).not.toBeInstanceOf(SyntaxError);
 		expect(String((caught as Error).message)).toContain(
 			"Database returned invalid JSON",
@@ -172,10 +172,10 @@ describe("PostGIS GeoJSON parsing", () => {
 			geometryType.deserializeValue?.(col, "not-json{{{");
 			expect.unreachable("expected corrupt GeoJSON to throw");
 		} catch (err) {
-			expect(err).toBeInstanceOf(InvalidInputError);
-			const context = (err as InvalidInputError).context;
-			expect(context?.columnTsName).toBe("location");
-			expect(context?.columnSqlName).toBe("location");
+			expect(err).toBeInstanceOf(NeoOrmInputError);
+			const inputErr = err as NeoOrmInputError;
+			expect(inputErr.column).toBe("location");
+			expect(inputErr.columnSql).toBe("location");
 		}
 	});
 });

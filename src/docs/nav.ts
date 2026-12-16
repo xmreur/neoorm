@@ -125,7 +125,7 @@ export const PAGE_META: Record<string, DocsPageMeta> = {
 		description:
 			"Structured error codes, constraint subclasses, and fixes.",
 		keywords:
-			"NeoOrmError NeoOrmQueryError UniqueViolationError ForeignKeyViolationError NotNullViolationError CheckViolationError",
+			"NeoOrmError NeoOrmQueryError NeoOrmConflictError NeoOrmForeignKeyError NeoOrmNotNullError NeoOrmCheckError NeoOrmInputError NeoOrmDriftError",
 	},
 	migrations: {
 		group: "tooling",

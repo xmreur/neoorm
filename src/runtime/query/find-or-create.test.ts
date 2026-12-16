@@ -7,8 +7,8 @@ import { defineSchema, fk, id, table, text } from "../../schema/index.js";
 import { QueryErrorCode } from "../error-codes.js";
 import {
 	createQueryError,
-	ForeignKeyViolationError,
-	NotNullViolationError,
+	NeoOrmForeignKeyError,
+	NeoOrmNotNullError,
 } from "../errors.js";
 import { createSqliteExecutor, type Executor } from "../executor.js";
 import { buildFindOrCreateQuery, FIND_OR_CREATE_FLAG } from "./compile.js";
@@ -139,7 +139,7 @@ describe("findOrCreateSqlite", () => {
 					create: { name: "Ada" },
 				},
 			),
-		).rejects.toBeInstanceOf(NotNullViolationError);
+		).rejects.toBeInstanceOf(NeoOrmNotNullError);
 	});
 });
 
@@ -169,7 +169,7 @@ describe("findOrCreateSqlite (runtime)", () => {
 				where: { email: "a@b.com" },
 				create: {},
 			}),
-		).rejects.toBeInstanceOf(NotNullViolationError);
+		).rejects.toBeInstanceOf(NeoOrmNotNullError);
 		db.close();
 	});
 
@@ -180,7 +180,7 @@ describe("findOrCreateSqlite (runtime)", () => {
 				where: { id: "post_1" },
 				create: { title: "Hello", authorId: "missing" },
 			}),
-		).rejects.toBeInstanceOf(ForeignKeyViolationError);
+		).rejects.toBeInstanceOf(NeoOrmForeignKeyError);
 		db.close();
 	});
 

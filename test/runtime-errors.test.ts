@@ -9,8 +9,10 @@ import {
 	suggestTsColumn,
 } from "../src/runtime/error-hints.js";
 import {
+	createQueryError,
 	formatQueryError,
 	formatSchemaError,
+	NeoOrmDriftError,
 	NeoOrmQueryError,
 	NeoOrmSchemaError,
 } from "../src/runtime/errors.js";
@@ -148,7 +150,7 @@ describe("runtime errors", () => {
 		} catch (err) {
 			expect(err).toBeInstanceOf(NeoOrmSchemaError);
 			const schemaErr = err as NeoOrmSchemaError;
-			expect(schemaErr.context.code).toBe("unknown_table_accessor");
+			expect(schemaErr.code).toBe("unknown_table_accessor");
 			expect(schemaErr.message).toContain("Suggestions:");
 			expect(schemaErr.message).toContain("serverMembers");
 		}
@@ -167,12 +169,10 @@ describe("runtime errors", () => {
 		} catch (err) {
 			expect(err).toBeInstanceOf(NeoOrmQueryError);
 			const queryErr = err as NeoOrmQueryError;
-			expect(queryErr.context.phase).toBe("compile");
-			expect(queryErr.context.code).toBe("unknown_column");
+			expect(queryErr.phase).toBe("compile");
+			expect(queryErr.code).toBe("unknown_column");
 			expect(
-				queryErr.context.suggestions?.some((s) =>
-					s.includes("createdAt"),
-				),
+				queryErr.suggestions.some((s) => s.includes("createdAt")),
 			).toBe(true);
 			expect(queryErr.message).toContain("createdAt");
 		}
@@ -255,5 +255,22 @@ describe("runtime errors", () => {
 		expect(
 			context.suggestions?.some((s) => s.includes("migrate deploy")),
 		).toBe(true);
+	});
+
+	it("maps a dotted SQLite missing column to the TypeScript name", () => {
+		const manifest = blogManifest();
+		const err = createQueryError(
+			enrichSqliteError(
+				{ message: "no such column: profiles.avatar_url" },
+				manifest,
+				{
+					operation: "select",
+					tableAccessor: "profiles",
+					sql: "SELECT ...",
+				},
+			),
+		);
+		expect(err).toBeInstanceOf(NeoOrmDriftError);
+		expect(err.column).toBe("avatarUrl");
 	});
 });

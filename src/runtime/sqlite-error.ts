@@ -1,6 +1,6 @@
 import type { Manifest, ManifestTable } from "../dialect/types.js";
 import { QueryErrorCode, type QueryErrorCodeValue } from "./error-codes.js";
-import type { QueryErrorContext } from "./errors.js";
+import type { KeyField, QueryErrorContext } from "./errors.js";
 import { truncateSql } from "./pg-error.js";
 
 export type SqliteErrorLike = {
@@ -41,36 +41,98 @@ function findTableBySqlName(
 	);
 }
 
-function parseSqliteConstraint(message: string): {
-	kind?: string;
+type SqliteConstraintColumn = { table?: string; column: string };
+
+type SqliteConstraint = {
+	kind?:
+		| "unique"
+		| "not_null"
+		| "foreign_key"
+		| "check"
+		| "no_such_table"
+		| "no_such_column";
 	table?: string;
 	column?: string;
-} {
-	const unique = message.match(/UNIQUE constraint failed: ([^.]+)\.(.+)/i);
-	if (unique?.[1] && unique[2]) {
-		return { kind: "unique", table: unique[1], column: unique[2] };
+	columns?: SqliteConstraintColumn[];
+	constraint?: string;
+};
+
+function splitQualified(token: string): SqliteConstraintColumn {
+	const dot = token.lastIndexOf(".");
+	if (dot <= 0) return { column: token };
+	return { table: token.slice(0, dot), column: token.slice(dot + 1) };
+}
+
+function constraintColumns(rest: string): SqliteConstraintColumn[] {
+	return rest
+		.split(/\s*,\s*/)
+		.map((token) => token.trim())
+		.filter((token) => token.length > 0)
+		.map(splitQualified);
+}
+
+function columnList(rest: string): SqliteConstraint {
+	const columns = constraintColumns(rest);
+	const first = columns[0];
+	const parsed: SqliteConstraint = { columns };
+	if (first?.table !== undefined) parsed.table = first.table;
+	if (columns.length === 1 && first) parsed.column = first.column;
+	return parsed;
+}
+
+function parseSqliteConstraint(message: string): SqliteConstraint {
+	const unique = message.match(/UNIQUE constraint failed:\s*(.+)/i);
+	if (unique?.[1]) {
+		return { kind: "unique", ...columnList(unique[1]) };
 	}
 
-	const notNull = message.match(/NOT NULL constraint failed: ([^.]+)\.(.+)/i);
-	if (notNull?.[1] && notNull[2]) {
-		return { kind: "not_null", table: notNull[1], column: notNull[2] };
+	const notNull = message.match(/NOT NULL constraint failed:\s*(.+)/i);
+	if (notNull?.[1]) {
+		return { kind: "not_null", ...columnList(notNull[1]) };
+	}
+
+	const check = message.match(/CHECK constraint failed(?::\s*(.*))?/i);
+	if (check) {
+		const name = check[1]?.trim();
+		return name ? { kind: "check", constraint: name } : { kind: "check" };
 	}
 
 	if (/FOREIGN KEY constraint failed/i.test(message)) {
 		return { kind: "foreign_key" };
 	}
 
-	const noTable = message.match(/no such table: (.+)/i);
+	const noTable = message.match(/no such table:\s*(.+)/i);
 	if (noTable?.[1]) {
-		return { kind: "no_such_table", table: noTable[1] };
+		return { kind: "no_such_table", table: noTable[1].trim() };
 	}
 
-	const noColumn = message.match(/no such column: (.+)/i);
+	const noColumn = message.match(/no such column:\s*(.+)/i);
 	if (noColumn?.[1]) {
-		return { kind: "no_such_column", column: noColumn[1] };
+		const qualified = splitQualified(noColumn[1].trim());
+		return qualified.table !== undefined
+			? {
+					kind: "no_such_column",
+					table: qualified.table,
+					column: qualified.column,
+				}
+			: { kind: "no_such_column", column: qualified.column };
 	}
 
 	return {};
+}
+
+function toKeyField(
+	table: ManifestTable | undefined,
+	token: string,
+): { field: KeyField; matched: boolean } {
+	const col = table?.columns.find((column) => column.sqlName === token);
+	return {
+		field: {
+			column: col?.tsName ?? token,
+			sqlName: col?.sqlName ?? token,
+		},
+		matched: col !== undefined,
+	};
 }
 
 function headlineForSqlite(
@@ -88,6 +150,10 @@ function headlineForSqlite(
 				: "null value violates not-null constraint";
 		case "foreign_key":
 			return "foreign key constraint failed";
+		case "check":
+			return parsed.constraint
+				? `check constraint "${parsed.constraint}" violated`
+				: "check constraint violated";
 		case "no_such_table":
 			return parsed.table
 				? `table "${parsed.table}" does not exist`
@@ -111,6 +177,8 @@ function errorCodeForSqlite(
 			return QueryErrorCode.not_null_violation;
 		case "foreign_key":
 			return QueryErrorCode.foreign_key_violation;
+		case "check":
+			return QueryErrorCode.check_violation;
 		case "no_such_table":
 			return QueryErrorCode.relation_not_found;
 		case "no_such_column":
@@ -164,6 +232,11 @@ function suggestionsForSqlite(
 				"Run `neoorm migrate deploy` if the schema changed recently",
 			);
 			break;
+		case "check":
+			suggestions.push(
+				"A check constraint or enum value was rejected by the database",
+			);
+			break;
 		case "no_such_table":
 			suggestions.push(
 				"The table does not exist in the database — schema may be out of date",
@@ -207,10 +280,31 @@ export function enrichSqliteError(
 
 	let columnTsName: string | undefined;
 	let columnSqlName: string | undefined;
-	if (parsed.column && table) {
-		const col = table.columns.find((c) => c.sqlName === parsed.column);
-		columnSqlName = parsed.column;
-		columnTsName = col?.tsName ?? parsed.column;
+	let fields: QueryErrorContext["fields"];
+	let action: QueryErrorContext["action"];
+	let constraint: string | undefined;
+	if (parsed.kind === "unique") {
+		const mapped = (parsed.columns ?? []).map((entry) =>
+			toKeyField(table, entry.column),
+		);
+		fields = mapped.map((entry) => entry.field);
+		const only = mapped.length === 1 ? mapped[0] : undefined;
+		if (only?.matched) {
+			columnTsName = only.field.column;
+			columnSqlName = only.field.sqlName;
+		}
+	} else if (
+		(parsed.kind === "not_null" || parsed.kind === "no_such_column") &&
+		parsed.column
+	) {
+		const mapped = toKeyField(table, parsed.column);
+		columnTsName = mapped.field.column;
+		columnSqlName = mapped.field.sqlName;
+	} else if (parsed.kind === "foreign_key") {
+		fields = [];
+		action = "unknown";
+	} else if (parsed.kind === "check" && parsed.constraint) {
+		constraint = parsed.constraint;
 	}
 
 	const code = errorCodeForSqlite(parsed);
@@ -221,6 +315,9 @@ export function enrichSqliteError(
 		code,
 		detail: headlineForSqlite(err.message, parsed),
 	};
+	if (fields !== undefined) context.fields = fields;
+	if (action !== undefined) context.action = action;
+	if (constraint !== undefined) context.constraint = constraint;
 
 	const tableAccessor = base.tableAccessor ?? table?.accessor;
 	if (tableAccessor !== undefined) {
