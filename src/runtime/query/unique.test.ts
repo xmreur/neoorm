@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { emptyManifest } from "../../codegen/diff-manifest.js";
 import type { ManifestColumn, ManifestTable } from "../../dialect/types.js";
 import { QueryErrorCode } from "../error-codes.js";
-import { QueryCompileError } from "../errors.js";
+import { NeoOrmCompileError } from "../errors.js";
 import type { Executor } from "../executor.js";
 import { FIND_OR_CREATE_FLAG } from "./compile.js";
 import { findUnique } from "./count.js";
@@ -208,10 +208,10 @@ describe("assertUniqueWhere", () => {
 			assertUniqueWhere(table, { published: true }, "delete");
 			expect.unreachable();
 		} catch (err) {
-			expect(err).toBeInstanceOf(QueryCompileError);
-			const compileErr = err as QueryCompileError;
+			expect(err).toBeInstanceOf(NeoOrmCompileError);
+			const compileErr = err as NeoOrmCompileError;
 			expect(compileErr.code).toBe(QueryErrorCode.unique_where_invalid);
-			expect(compileErr.context.operation).toBe("delete");
+			expect(compileErr.operation).toBe("delete");
 		}
 	});
 
@@ -246,12 +246,12 @@ describe("assertUniqueWhere", () => {
 			assertUniqueWhere(table, { slug: { contains: "hel" } }, "upsert");
 			expect.unreachable();
 		} catch (err) {
-			expect(err).toBeInstanceOf(QueryCompileError);
-			const compileErr = err as QueryCompileError;
+			expect(err).toBeInstanceOf(NeoOrmCompileError);
+			const compileErr = err as NeoOrmCompileError;
 			expect(compileErr.code).toBe(QueryErrorCode.unique_where_invalid);
 			expect(compileErr.message).toContain("scalar equality");
-			expect(compileErr.context.operation).toBe("upsert");
-			expect(compileErr.context.columnTsName).toBe("slug");
+			expect(compileErr.operation).toBe("upsert");
+			expect(compileErr.column).toBe("slug");
 		}
 	});
 
@@ -262,7 +262,7 @@ describe("assertUniqueWhere", () => {
 				{ slug: { equals: "hello", mode: "insensitive" } },
 				"findOrCreate",
 			),
-		).toThrow(QueryCompileError);
+		).toThrow(NeoOrmCompileError);
 	});
 });
 
@@ -321,7 +321,7 @@ describe("singular update/delete unique where", () => {
 			}),
 		).rejects.toMatchObject({
 			code: QueryErrorCode.unique_where_invalid,
-			context: { operation: "update" },
+			operation: "update",
 		});
 	});
 
@@ -332,7 +332,7 @@ describe("singular update/delete unique where", () => {
 			}),
 		).rejects.toMatchObject({
 			code: QueryErrorCode.unique_where_invalid,
-			context: { operation: "delete" },
+			operation: "delete",
 		});
 	});
 

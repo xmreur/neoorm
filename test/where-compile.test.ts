@@ -693,10 +693,7 @@ describe("where compilation", () => {
 			compileWhere(manifest, users, { emial: "a" }, postgresDialect);
 		} catch (err) {
 			expect((err as { code: string }).code).toBe("unknown_column");
-			expect(
-				(err as { context: { suggestions?: string[] } }).context
-					.suggestions,
-			).toEqual(
+			expect((err as { suggestions?: string[] }).suggestions).toEqual(
 				expect.arrayContaining([expect.stringContaining("email")]),
 			);
 		}
@@ -737,10 +734,7 @@ describe("where compilation", () => {
 				/unsupported where operator "equls"/,
 			);
 			expect((err as { code: string }).code).toBe("invalid_args");
-			expect(
-				(err as { context: { suggestions?: string[] } }).context
-					.suggestions,
-			).toEqual(
+			expect((err as { suggestions?: string[] }).suggestions).toEqual(
 				expect.arrayContaining([expect.stringContaining("equals")]),
 			);
 		}

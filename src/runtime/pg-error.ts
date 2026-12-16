@@ -1,6 +1,11 @@
 import type { Manifest, ManifestTable } from "../dialect/types.js";
 import { QueryErrorCode, type QueryErrorCodeValue } from "./error-codes.js";
-import type { QueryErrorContext, QueryOperation } from "./errors.js";
+import type {
+	ForeignKeyAction,
+	KeyField,
+	QueryErrorContext,
+	QueryOperation,
+} from "./errors.js";
 
 export type PgErrorLike = {
 	code?: string;
@@ -58,6 +63,100 @@ function resolveColumnNames(
 		columnSqlName: sqlColumn,
 		columnTsName: col?.tsName ?? sqlColumn,
 	};
+}
+
+function readParenGroup(
+	input: string,
+	openAt: number,
+): { inner: string; closeAt: number } | undefined {
+	if (input[openAt] !== "(") return undefined;
+	let depth = 1;
+	for (let i = openAt + 1; i < input.length; i++) {
+		const ch = input[i];
+		if (ch === "(") {
+			depth++;
+		} else if (ch === ")") {
+			depth--;
+			if (depth === 0) {
+				return { inner: input.slice(openAt + 1, i), closeAt: i };
+			}
+		}
+	}
+	return undefined;
+}
+
+type ParsedPgKey = {
+	columns: string[];
+	/** Parallel to `columns`. Absent when the value list could not be zipped. */
+	values?: string[];
+	action?: ForeignKeyAction;
+	referencedSqlName?: string;
+};
+
+function parsePgKeyDetail(detail: string): ParsedPgKey | undefined {
+	const marker = "Key (";
+	const at = detail.indexOf(marker);
+	if (at < 0) return undefined;
+	const columnsGroup = readParenGroup(detail, at + marker.length - 1);
+	if (!columnsGroup) return undefined;
+	if (
+		detail.slice(columnsGroup.closeAt + 1, columnsGroup.closeAt + 3) !==
+		"=("
+	) {
+		return undefined;
+	}
+	const valuesGroup = readParenGroup(detail, columnsGroup.closeAt + 2);
+	if (!valuesGroup) return undefined;
+
+	const columns =
+		columnsGroup.inner === "" ? [] : columnsGroup.inner.split(", ");
+	let values: string[] | undefined;
+	if (columns.length === 1) {
+		values = [valuesGroup.inner];
+	} else if (columns.length > 1) {
+		const parts = valuesGroup.inner.split(", ");
+		if (parts.length === columns.length) values = parts;
+	}
+
+	const parsed: ParsedPgKey = { columns };
+	if (values !== undefined) parsed.values = values;
+
+	const suffix = detail.slice(valuesGroup.closeAt + 1);
+	const missing = suffix.match(/ is not present in table "([^"]*)"/);
+	const referenced = suffix.match(
+		/ is still referenced from table "([^"]*)"/,
+	);
+	if (missing?.[1] !== undefined) {
+		parsed.action = "missing";
+		parsed.referencedSqlName = missing[1];
+	} else if (referenced?.[1] !== undefined) {
+		parsed.action = "referenced";
+		parsed.referencedSqlName = referenced[1];
+	}
+	return parsed;
+}
+
+function invalidInputValue(text: string | undefined): string | undefined {
+	if (!text) return undefined;
+	return text.match(/invalid input syntax for type [^:]+: "([^"]*)"/)?.[1];
+}
+
+function toKeyField(
+	table: ManifestTable | undefined,
+	token: string,
+	value?: string,
+): { field: KeyField; matched: boolean } {
+	const col = table?.columns.find((column) => column.sqlName === token);
+	const field: KeyField = {
+		column: col?.tsName ?? token,
+		sqlName: col?.sqlName ?? token,
+	};
+	if (value !== undefined) field.value = value;
+	return { field, matched: col !== undefined };
+}
+
+function referencedAccessor(manifest: Manifest, sqlName: string): string {
+	return findTableBySqlName(manifest, sqlName)?.accessor ?? sqlName;
 }
 
 function headlineForPgCode(err: PgErrorLike): string {
@@ -219,11 +318,6 @@ export function enrichPgError(
 		findTableByAccessor(manifest, base.tableAccessor) ??
 		findTableBySqlName(manifest, err.table);
 
-	const { columnTsName, columnSqlName } = resolveColumnNames(
-		table,
-		err.column,
-	);
-
 	const context: QueryErrorContext = {
 		operation: base.operation,
 		phase: "runtime",
@@ -244,14 +338,6 @@ export function enrichPgError(
 		context.tableSqlName = tableSqlName;
 	}
 
-	if (columnTsName !== undefined) {
-		context.columnTsName = columnTsName;
-	}
-
-	if (columnSqlName !== undefined) {
-		context.columnSqlName = columnSqlName;
-	}
-
 	if (err.code !== undefined) {
 		context.pgCode = err.code;
 	}
@@ -260,7 +346,64 @@ export function enrichPgError(
 		context.constraint = err.constraint;
 	}
 
-	const suggestions = suggestionsForPgError(err, table, columnTsName);
+	const key = err.detail ? parsePgKeyDetail(err.detail) : undefined;
+	const parsedKey =
+		(err.code === "23505" || err.code === "23503") &&
+		key !== undefined &&
+		key.columns.length > 0;
+
+	if (parsedKey && key) {
+		const mapped = key.columns.map((token, index) => {
+			const value = key.values?.[index];
+			return value !== undefined
+				? toKeyField(table, token, value)
+				: toKeyField(table, token);
+		});
+		context.fields = mapped.map((entry) => entry.field);
+		const only = mapped.length === 1 ? mapped[0] : undefined;
+		if (only?.matched) {
+			context.columnTsName = only.field.column;
+			context.columnSqlName = only.field.sqlName;
+		}
+	} else {
+		const { columnTsName, columnSqlName } = resolveColumnNames(
+			table,
+			err.column,
+		);
+		if (columnTsName !== undefined) {
+			context.columnTsName = columnTsName;
+		}
+		if (columnSqlName !== undefined) {
+			context.columnSqlName = columnSqlName;
+		}
+	}
+
+	if (err.code === "23503") {
+		if (key?.action === "missing" || key?.action === "referenced") {
+			context.action = key.action;
+			if (key.referencedSqlName) {
+				context.referencedTable = referencedAccessor(
+					manifest,
+					key.referencedSqlName,
+				);
+			}
+		} else {
+			context.action = "unknown";
+		}
+		if (context.fields === undefined) {
+			context.fields = [];
+		}
+	}
+
+	if (err.code === "22P02") {
+		const value =
+			invalidInputValue(err.message) ?? invalidInputValue(err.detail);
+		if (value !== undefined) {
+			context.value = value;
+		}
+	}
+
+	const suggestions = suggestionsForPgError(err, table, context.columnTsName);
 	if (suggestions.length > 0) {
 		context.suggestions = suggestions;
 	}

@@ -4,9 +4,9 @@ import { schemaToManifest } from "../../codegen/schema-to-manifest.js";
 import { sqliteDialect } from "../../dialect/sqlite.js";
 import { defineSchema, fk, id, table, text } from "../../schema/index.js";
 import {
-	ForeignKeyViolationError,
-	NotNullViolationError,
-	UniqueViolationError,
+	NeoOrmConflictError,
+	NeoOrmForeignKeyError,
+	NeoOrmNotNullError,
 } from "../errors.js";
 import { createSqliteExecutor } from "../executor.js";
 import { createRecord } from "./create.js";
@@ -50,36 +50,56 @@ describe("SQLite constraint errors", () => {
 		return { db, runtime, executor: createSqliteExecutor(db) };
 	}
 
-	it("maps unique failures to UniqueViolationError", async () => {
+	it("maps unique failures to NeoOrmConflictError", async () => {
 		const { db, runtime, executor } = openDb();
-		await createRecord(executor, runtime, "users", {
-			data: { email: "a@b.com", name: "Ada" },
-		});
-		await expect(
-			createRecord(executor, runtime, "users", {
+		try {
+			await createRecord(executor, runtime, "users", {
+				data: { email: "a@b.com", name: "Ada" },
+			});
+			await createRecord(executor, runtime, "users", {
 				data: { email: "a@b.com", name: "Grace" },
-			}),
-		).rejects.toBeInstanceOf(UniqueViolationError);
-		db.close();
+			});
+			expect.unreachable("expected unique violation");
+		} catch (err) {
+			expect(err).toBeInstanceOf(NeoOrmConflictError);
+			if (!(err instanceof NeoOrmConflictError)) return;
+			expect(err.table).toBe("users");
+			expect(err.fields).toEqual([{ column: "email", sqlName: "email" }]);
+		} finally {
+			db.close();
+		}
 	});
 
-	it("maps NOT NULL failures to NotNullViolationError", async () => {
+	it("maps NOT NULL failures to NeoOrmNotNullError", async () => {
 		const { db, runtime, executor } = openDb();
-		await expect(
-			createRecord(executor, runtime, "users", {
+		try {
+			await createRecord(executor, runtime, "users", {
 				data: { email: "a@b.com" },
-			}),
-		).rejects.toBeInstanceOf(NotNullViolationError);
-		db.close();
+			});
+			expect.unreachable("expected not-null violation");
+		} catch (err) {
+			expect(err).toBeInstanceOf(NeoOrmNotNullError);
+			if (!(err instanceof NeoOrmNotNullError)) return;
+			expect(err.column).toBe("name");
+		} finally {
+			db.close();
+		}
 	});
 
-	it("maps foreign key failures to ForeignKeyViolationError", async () => {
+	it("maps foreign key failures to NeoOrmForeignKeyError", async () => {
 		const { db, runtime, executor } = openDb();
-		await expect(
-			createRecord(executor, runtime, "posts", {
+		try {
+			await createRecord(executor, runtime, "posts", {
 				data: { title: "Hello", authorId: "missing" },
-			}),
-		).rejects.toBeInstanceOf(ForeignKeyViolationError);
-		db.close();
+			});
+			expect.unreachable("expected foreign key violation");
+		} catch (err) {
+			expect(err).toBeInstanceOf(NeoOrmForeignKeyError);
+			if (!(err instanceof NeoOrmForeignKeyError)) return;
+			expect(err.action).toBe("unknown");
+			expect(err.fields).toEqual([]);
+		} finally {
+			db.close();
+		}
 	});
 });

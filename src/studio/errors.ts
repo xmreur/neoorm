@@ -1,5 +1,9 @@
 import { QueryErrorCode } from "../runtime/error-codes.js";
-import { NeoOrmError } from "../runtime/errors.js";
+import {
+	NeoOrmError,
+	NeoOrmQueryError,
+	NeoOrmSchemaError,
+} from "../runtime/errors.js";
 
 export type StudioErrorBody = {
 	error: {
@@ -38,52 +42,25 @@ const UNAVAILABLE_CODES = new Set<string>([
 	QueryErrorCode.driver_error,
 ]);
 
+function studioBody(
+	code: string,
+	message: string,
+	extra: Omit<StudioErrorBody["error"], "code" | "message"> = {},
+): StudioErrorBody {
+	return { error: { code, message, ...extra } };
+}
+
 /** Map a thrown error to an HTTP status + JSON body for Studio API responses. */
 export function toStudioError(err: unknown): {
 	status: number;
 	body: StudioErrorBody;
 } {
 	if (err instanceof NeoOrmError) {
-		const context =
-			(err as { context?: Record<string, unknown> }).context ?? {};
-		const tableAccessor =
-			typeof context.tableAccessor === "string"
-				? context.tableAccessor
-				: undefined;
-		const columnTsName =
-			typeof context.columnTsName === "string"
-				? context.columnTsName
-				: undefined;
-		const columnSqlName =
-			typeof context.columnSqlName === "string"
-				? context.columnSqlName
-				: undefined;
-		const constraint =
-			typeof context.constraint === "string"
-				? context.constraint
-				: undefined;
-		const detail =
-			typeof context.detail === "string" ? context.detail : undefined;
-		const body: StudioErrorBody = {
-			error: {
-				code: err.code,
-				message: err.message,
-				...(tableAccessor !== undefined ? { tableAccessor } : {}),
-				...(columnTsName !== undefined ? { columnTsName } : {}),
-				...(columnSqlName !== undefined ? { columnSqlName } : {}),
-				...(constraint !== undefined ? { constraint } : {}),
-				...(detail !== undefined ? { detail } : {}),
-			},
-		};
+		const body = studioBodyFor(err);
 		if (UNAVAILABLE_CODES.has(err.code)) {
 			return {
 				status: 503,
-				body: {
-					error: {
-						code: err.code,
-						message: "Database unavailable",
-					},
-				},
+				body: studioBody(err.code, "Database unavailable"),
 			};
 		}
 		if (CLIENT_ERROR_CODES.has(err.code)) return { status: 400, body };
@@ -92,17 +69,38 @@ export function toStudioError(err: unknown): {
 	if (err instanceof SyntaxError) {
 		return {
 			status: 400,
-			body: { error: { code: "invalid_json", message: "Invalid JSON" } },
+			body: studioBody("invalid_json", "Invalid JSON"),
 		};
 	}
 	return internalStudioError();
 }
 
+function studioBodyFor(err: NeoOrmError): StudioErrorBody {
+	if (err instanceof NeoOrmQueryError) {
+		return studioBody(err.code, err.message, {
+			...(err.table !== undefined ? { tableAccessor: err.table } : {}),
+			...(err.column !== undefined ? { columnTsName: err.column } : {}),
+			...(err.columnSql !== undefined
+				? { columnSqlName: err.columnSql }
+				: {}),
+			...(err.constraint !== undefined
+				? { constraint: err.constraint }
+				: {}),
+			detail: err.detail,
+		});
+	}
+	if (err instanceof NeoOrmSchemaError) {
+		return studioBody(err.code, err.message, {
+			...(err.table !== undefined ? { tableAccessor: err.table } : {}),
+			...(err.detail !== "" ? { detail: err.detail } : {}),
+		});
+	}
+	return studioBody(err.code, err.message);
+}
+
 function internalStudioError(): { status: number; body: StudioErrorBody } {
 	return {
 		status: 500,
-		body: {
-			error: { code: "internal", message: "Internal server error" },
-		},
+		body: studioBody("internal", "Internal server error"),
 	};
 }

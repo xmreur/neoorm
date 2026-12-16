@@ -13,6 +13,18 @@ export type QueryOperation =
 	| "findOrCreate"
 	| "raw";
 
+/** One column of a unique or foreign key the driver reported. */
+export type KeyField = {
+	/** TS column name when the manifest matches `sqlName`; otherwise the driver token. */
+	column: string;
+	sqlName: string;
+	/** Driver text. Omit the property when the dialect did not report a value. */
+	value?: string;
+};
+
+/** Why a foreign key statement was rejected. */
+export type ForeignKeyAction = "missing" | "referenced" | "unknown";
+
 /** Context attached to {@link NeoOrmQueryError}. */
 export type QueryErrorContext = {
 	operation: QueryOperation;
@@ -28,6 +40,11 @@ export type QueryErrorContext = {
 	migrationHint?: string;
 	phase?: "compile" | "runtime";
 	suggestions?: string[];
+	fields?: readonly KeyField[];
+	referencedTable?: string;
+	action?: ForeignKeyAction;
+	/** Rejected input text for invalid_input. Not used for conflicts (those use `fields`). */
+	value?: string;
 };
 
 /** Context attached to {@link NeoOrmSchemaError}. */
@@ -112,11 +129,18 @@ function appendSuggestions(lines: string[], suggestions?: string[]): void {
 	}
 }
 
+function formatKeyField(field: KeyField): string {
+	const column = sanitizeErrorText(field.column);
+	if (field.value === undefined) return column;
+	return `${column}="${sanitizeErrorText(field.value)}"`;
+}
+
 /** Format a query error context into a multi-line message. */
 export function formatQueryError(context: QueryErrorContext): string {
 	const target = operationTarget(context);
 	const reason = sanitizeErrorText(context.detail ?? "database error");
 	const lines: string[] = [];
+	const hasFields = context.fields !== undefined && context.fields.length > 0;
 
 	if (context.phase === "compile") {
 		lines.push(`Query build failed on ${target}: ${reason}`);
@@ -134,7 +158,7 @@ export function formatQueryError(context: QueryErrorContext): string {
 		lines.push(`  Table: ${parts.join(", ")}`);
 	}
 
-	if (context.columnTsName || context.columnSqlName) {
+	if (!hasFields && (context.columnTsName || context.columnSqlName)) {
 		if (
 			context.columnTsName &&
 			context.columnSqlName &&
@@ -152,12 +176,35 @@ export function formatQueryError(context: QueryErrorContext): string {
 		}
 	}
 
+	if (hasFields && context.fields) {
+		lines.push(
+			`  Fields: ${context.fields.map(formatKeyField).join(", ")}`,
+		);
+	}
+
+	if (context.referencedTable) {
+		lines.push(
+			`  References: ${sanitizeErrorText(context.referencedTable)}`,
+		);
+	}
+
+	if (context.action === "missing" || context.action === "referenced") {
+		lines.push(`  Action: ${context.action}`);
+	}
+
+	if (context.value !== undefined && !hasFields) {
+		lines.push(`  Value: "${sanitizeErrorText(context.value)}"`);
+	}
+
 	if (context.constraint) {
 		lines.push(`  Constraint: ${sanitizeErrorText(context.constraint)}`);
 	}
 
 	if (context.pgCode) {
-		lines.push(`  PostgreSQL code: ${sanitizeErrorText(context.pgCode)}`);
+		const label = /^[0-9A-Z]{5}$/.test(context.pgCode)
+			? "PostgreSQL code"
+			: "Driver code";
+		lines.push(`  ${label}: ${sanitizeErrorText(context.pgCode)}`);
 	}
 
 	if (context.sql) {
@@ -243,57 +290,101 @@ export abstract class NeoOrmError extends Error {
 
 /** Thrown when a query fails at compile time or at the database. */
 export class NeoOrmQueryError extends NeoOrmError {
-	readonly context: QueryErrorContext;
 	readonly code: QueryErrorCodeValue;
+	readonly operation: QueryOperation;
+	readonly phase: "compile" | "runtime";
+	readonly table?: string;
+	readonly sqlName?: string;
+	readonly column?: string;
+	readonly columnSql?: string;
+	readonly constraint?: string;
+	readonly sql: string;
+	readonly detail: string;
+	readonly suggestions: readonly string[];
+	readonly migration?: string;
+	readonly driverCode?: string;
 
 	constructor(context: QueryErrorContext, cause?: unknown) {
 		super(formatQueryError(context), cause);
 		this.name = "NeoOrmQueryError";
-		this.context = context;
 		this.code = context.code;
+		this.operation = context.operation;
+		this.phase = context.phase ?? "runtime";
+		this.sql = context.sql;
+		this.detail = context.detail ?? "database error";
+		this.suggestions = context.suggestions ?? [];
+		if (context.tableAccessor !== undefined) {
+			this.table = context.tableAccessor;
+		}
+		if (context.tableSqlName !== undefined) {
+			this.sqlName = context.tableSqlName;
+		}
+		if (context.columnTsName !== undefined) {
+			this.column = context.columnTsName;
+		}
+		if (context.columnSqlName !== undefined) {
+			this.columnSql = context.columnSqlName;
+		}
+		if (context.constraint !== undefined) {
+			this.constraint = context.constraint;
+		}
+		if (context.migrationHint !== undefined) {
+			this.migration = context.migrationHint;
+		}
+		if (context.pgCode !== undefined) {
+			this.driverCode = context.pgCode;
+		}
 	}
 }
 
 /** Thrown when a query fails at compile time (query builder mistakes). */
-export class QueryCompileError extends NeoOrmQueryError {
+export class NeoOrmCompileError extends NeoOrmQueryError {
 	constructor(context: QueryErrorContext, cause?: unknown) {
 		super({ ...context, phase: "compile" }, cause);
-		this.name = "QueryCompileError";
+		this.name = "NeoOrmCompileError";
 	}
 }
 
 /** Thrown when a unique constraint is violated at the database. */
-export class UniqueViolationError extends NeoOrmQueryError {
+export class NeoOrmConflictError extends NeoOrmQueryError {
+	readonly fields: readonly KeyField[];
+
 	constructor(context: QueryErrorContext, cause?: unknown) {
-		super(
-			{
-				...context,
-				code: QueryErrorCode.unique_violation,
-				phase: "runtime",
-			},
-			cause,
-		);
-		this.name = "UniqueViolationError";
+		const forced: QueryErrorContext = {
+			...context,
+			code: QueryErrorCode.unique_violation,
+			phase: "runtime",
+		};
+		super(forced, cause);
+		this.name = "NeoOrmConflictError";
+		this.fields = forced.fields ?? [];
 	}
 }
 
 /** Thrown when a foreign key constraint is violated at the database. */
-export class ForeignKeyViolationError extends NeoOrmQueryError {
+export class NeoOrmForeignKeyError extends NeoOrmQueryError {
+	readonly fields: readonly KeyField[];
+	readonly referencedTable?: string;
+	readonly action: ForeignKeyAction;
+
 	constructor(context: QueryErrorContext, cause?: unknown) {
-		super(
-			{
-				...context,
-				code: QueryErrorCode.foreign_key_violation,
-				phase: "runtime",
-			},
-			cause,
-		);
-		this.name = "ForeignKeyViolationError";
+		const forced: QueryErrorContext = {
+			...context,
+			code: QueryErrorCode.foreign_key_violation,
+			phase: "runtime",
+		};
+		super(forced, cause);
+		this.name = "NeoOrmForeignKeyError";
+		this.fields = forced.fields ?? [];
+		this.action = forced.action ?? "unknown";
+		if (forced.referencedTable !== undefined) {
+			this.referencedTable = forced.referencedTable;
+		}
 	}
 }
 
 /** Thrown when a not-null constraint is violated at the database. */
-export class NotNullViolationError extends NeoOrmQueryError {
+export class NeoOrmNotNullError extends NeoOrmQueryError {
 	constructor(context: QueryErrorContext, cause?: unknown) {
 		super(
 			{
@@ -303,12 +394,12 @@ export class NotNullViolationError extends NeoOrmQueryError {
 			},
 			cause,
 		);
-		this.name = "NotNullViolationError";
+		this.name = "NeoOrmNotNullError";
 	}
 }
 
 /** Thrown when a check constraint is violated at the database. */
-export class CheckViolationError extends NeoOrmQueryError {
+export class NeoOrmCheckError extends NeoOrmQueryError {
 	constructor(context: QueryErrorContext, cause?: unknown) {
 		super(
 			{
@@ -318,30 +409,48 @@ export class CheckViolationError extends NeoOrmQueryError {
 			},
 			cause,
 		);
-		this.name = "CheckViolationError";
+		this.name = "NeoOrmCheckError";
 	}
 }
 
 /** Thrown when the database rejects a value due to invalid input/type. */
-export class InvalidInputError extends NeoOrmQueryError {
+export class NeoOrmInputError extends NeoOrmQueryError {
+	readonly value?: string;
+
 	constructor(context: QueryErrorContext, cause?: unknown) {
-		super(
-			{
-				...context,
-				code: QueryErrorCode.invalid_input,
-				phase: "runtime",
-			},
-			cause,
-		);
-		this.name = "InvalidInputError";
+		const forced: QueryErrorContext = {
+			...context,
+			code: QueryErrorCode.invalid_input,
+			phase: "runtime",
+		};
+		super(forced, cause);
+		this.name = "NeoOrmInputError";
+		if (forced.value !== undefined) {
+			this.value = forced.value;
+		}
 	}
 }
 
 /** Thrown when a table or column is missing (schema drift). */
-export class SchemaDriftError extends NeoOrmQueryError {
+export class NeoOrmDriftError extends NeoOrmQueryError {
 	constructor(context: QueryErrorContext, cause?: unknown) {
 		super({ ...context, phase: "runtime" }, cause);
-		this.name = "SchemaDriftError";
+		this.name = "NeoOrmDriftError";
+	}
+}
+
+/** Thrown when opening the database connection fails. */
+export class NeoOrmConnectionError extends NeoOrmQueryError {
+	constructor(context: QueryErrorContext, cause?: unknown) {
+		super(
+			{
+				...context,
+				code: QueryErrorCode.connection_error,
+				phase: "runtime",
+			},
+			cause,
+		);
+		this.name = "NeoOrmConnectionError";
 	}
 }
 
@@ -351,23 +460,25 @@ export function createQueryError(
 	cause?: unknown,
 ): NeoOrmQueryError {
 	if (context.phase === "compile") {
-		return new QueryCompileError(context, cause);
+		return new NeoOrmCompileError(context, cause);
 	}
 
 	switch (context.code) {
 		case QueryErrorCode.unique_violation:
-			return new UniqueViolationError(context, cause);
+			return new NeoOrmConflictError(context, cause);
 		case QueryErrorCode.foreign_key_violation:
-			return new ForeignKeyViolationError(context, cause);
+			return new NeoOrmForeignKeyError(context, cause);
 		case QueryErrorCode.not_null_violation:
-			return new NotNullViolationError(context, cause);
+			return new NeoOrmNotNullError(context, cause);
 		case QueryErrorCode.check_violation:
-			return new CheckViolationError(context, cause);
+			return new NeoOrmCheckError(context, cause);
 		case QueryErrorCode.invalid_input:
-			return new InvalidInputError(context, cause);
+			return new NeoOrmInputError(context, cause);
 		case QueryErrorCode.relation_not_found:
 		case QueryErrorCode.column_not_found:
-			return new SchemaDriftError(context, cause);
+			return new NeoOrmDriftError(context, cause);
+		case QueryErrorCode.connection_error:
+			return new NeoOrmConnectionError(context, cause);
 		default:
 			return new NeoOrmQueryError(context, cause);
 	}
@@ -375,14 +486,44 @@ export function createQueryError(
 
 /** Thrown when schema compilation or migration fails. */
 export class NeoOrmSchemaError extends NeoOrmError {
-	readonly context: SchemaErrorContext;
 	readonly code: SchemaErrorCodeValue;
+	readonly detail: string;
+	readonly suggestions: readonly string[];
+	readonly schemaPath?: string;
+	readonly table?: string;
+	readonly sqlName?: string;
+	readonly hint?: string;
+	readonly migration?: string;
+	readonly file?: string;
+	readonly statement?: string;
 
 	constructor(context: SchemaErrorContext, cause?: unknown) {
 		super(formatSchemaError(context), cause);
 		this.name = "NeoOrmSchemaError";
-		this.context = context;
 		this.code = context.code;
+		this.detail = context.detail ?? "";
+		this.suggestions = context.suggestions ?? [];
+		if (context.schemaPath !== undefined) {
+			this.schemaPath = context.schemaPath;
+		}
+		if (context.tableAccessor !== undefined) {
+			this.table = context.tableAccessor;
+		}
+		if (context.tableSqlName !== undefined) {
+			this.sqlName = context.tableSqlName;
+		}
+		if (context.manyToManyHint !== undefined) {
+			this.hint = context.manyToManyHint;
+		}
+		if (context.migrationName !== undefined) {
+			this.migration = context.migrationName;
+		}
+		if (context.sqlPath !== undefined) {
+			this.file = context.sqlPath;
+		}
+		if (context.statement !== undefined) {
+			this.statement = context.statement;
+		}
 	}
 }
 
@@ -411,32 +552,34 @@ export function isSchemaError(err: unknown): err is NeoOrmSchemaError {
 	return err instanceof NeoOrmSchemaError;
 }
 
-export function isQueryCompileError(err: unknown): err is QueryCompileError {
-	return err instanceof QueryCompileError;
+export function isNeoOrmCompile(err: unknown): err is NeoOrmCompileError {
+	return err instanceof NeoOrmCompileError;
 }
 
-export function isUniqueViolation(err: unknown): err is UniqueViolationError {
-	return err instanceof UniqueViolationError;
+export function isNeoOrmConflict(err: unknown): err is NeoOrmConflictError {
+	return err instanceof NeoOrmConflictError;
 }
 
-export function isForeignKeyViolation(
-	err: unknown,
-): err is ForeignKeyViolationError {
-	return err instanceof ForeignKeyViolationError;
+export function isNeoOrmForeignKey(err: unknown): err is NeoOrmForeignKeyError {
+	return err instanceof NeoOrmForeignKeyError;
 }
 
-export function isNotNullViolation(err: unknown): err is NotNullViolationError {
-	return err instanceof NotNullViolationError;
+export function isNeoOrmNotNull(err: unknown): err is NeoOrmNotNullError {
+	return err instanceof NeoOrmNotNullError;
 }
 
-export function isCheckViolation(err: unknown): err is CheckViolationError {
-	return err instanceof CheckViolationError;
+export function isNeoOrmCheck(err: unknown): err is NeoOrmCheckError {
+	return err instanceof NeoOrmCheckError;
 }
 
-export function isInvalidInput(err: unknown): err is InvalidInputError {
-	return err instanceof InvalidInputError;
+export function isNeoOrmInput(err: unknown): err is NeoOrmInputError {
+	return err instanceof NeoOrmInputError;
 }
 
-export function isSchemaDriftError(err: unknown): err is SchemaDriftError {
-	return err instanceof SchemaDriftError;
+export function isNeoOrmDrift(err: unknown): err is NeoOrmDriftError {
+	return err instanceof NeoOrmDriftError;
+}
+
+export function isNeoOrmConnection(err: unknown): err is NeoOrmConnectionError {
+	return err instanceof NeoOrmConnectionError;
 }

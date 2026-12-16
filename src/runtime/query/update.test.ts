@@ -4,7 +4,7 @@ import { schemaToManifest } from "../../codegen/schema-to-manifest.js";
 import { sqliteDialect } from "../../dialect/sqlite.js";
 import { defineSchema, fk, id, table, text } from "../../schema/index.js";
 import { QueryErrorCode } from "../error-codes.js";
-import { QueryCompileError, UniqueViolationError } from "../errors.js";
+import { NeoOrmCompileError, NeoOrmConflictError } from "../errors.js";
 import { createSqliteExecutor } from "../executor.js";
 import { createRecord } from "./create.js";
 import { deleteRecord } from "./delete.js";
@@ -76,8 +76,8 @@ describe("splitScalarsAndRelationWrites invalid nested writes", () => {
 			);
 			expect.unreachable("expected invalid_nested_write");
 		} catch (err) {
-			expect(err).toBeInstanceOf(QueryCompileError);
-			expect((err as QueryCompileError).code).toBe(
+			expect(err).toBeInstanceOf(NeoOrmCompileError);
+			expect((err as NeoOrmCompileError).code).toBe(
 				QueryErrorCode.invalid_nested_write,
 			);
 		}
@@ -211,7 +211,7 @@ describe("update nested to-one create", () => {
 					},
 				},
 			}),
-		).rejects.toBeInstanceOf(UniqueViolationError);
+		).rejects.toBeInstanceOf(NeoOrmConflictError);
 
 		const users = await findMany(executor, runtime, "users", {});
 		expect(users.map((row) => row.email).sort()).toEqual(["ada@b.com"]);

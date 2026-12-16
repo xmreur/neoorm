@@ -3,7 +3,7 @@ import { schema } from "../examples/blog/schema.js";
 import { schemaToManifest } from "../src/codegen/schema-to-manifest.js";
 import { sqliteDialect } from "../src/dialect/sqlite.js";
 import { QueryErrorCode } from "../src/runtime/error-codes.js";
-import { InvalidInputError, isInvalidInput } from "../src/runtime/errors.js";
+import { isNeoOrmInput, NeoOrmInputError } from "../src/runtime/errors.js";
 import { parseDbJsonValue } from "../src/runtime/parse-db-json.js";
 import { mapRowToTs } from "../src/runtime/query/map-row.js";
 import {
@@ -27,26 +27,26 @@ describe("parseDbJsonValue", () => {
 		});
 	});
 
-	it("wraps SyntaxError in InvalidInputError", () => {
+	it("wraps SyntaxError in NeoOrmInputError", () => {
 		expect(() =>
 			parseDbJsonValue("{not-json", { columnTsName: "metadata" }),
-		).toThrow(InvalidInputError);
+		).toThrow(NeoOrmInputError);
 
 		try {
 			parseDbJsonValue("{not-json", { columnTsName: "metadata" });
 		} catch (err) {
-			expect(isInvalidInput(err)).toBe(true);
-			if (!isInvalidInput(err)) return;
+			expect(isNeoOrmInput(err)).toBe(true);
+			if (!isNeoOrmInput(err)) return;
 			expect(err.code).toBe(QueryErrorCode.invalid_input);
-			expect(err.context.phase).toBe("runtime");
-			expect(err.context.columnTsName).toBe("metadata");
+			expect(err.phase).toBe("runtime");
+			expect(err.column).toBe("metadata");
 			expect(err.cause).toBeInstanceOf(SyntaxError);
 		}
 	});
 });
 
 describe("JSON column hydration", () => {
-	it("throws InvalidInputError for corrupt jsonb TEXT", () => {
+	it("throws NeoOrmInputError for corrupt jsonb TEXT", () => {
 		const manifest = schemaToManifest(schema);
 		const posts = manifestTable(manifest, "posts");
 
@@ -57,12 +57,12 @@ describe("JSON column hydration", () => {
 				body: "World",
 				metadata: "{not-json",
 			}),
-		).toThrow(InvalidInputError);
+		).toThrow(NeoOrmInputError);
 	});
 });
 
 describe("SQLite json_object hydration", () => {
-	it("throws InvalidInputError for corrupt json_agg payloads", () => {
+	it("throws NeoOrmInputError for corrupt json_agg payloads", () => {
 		const manifest = schemaToManifest(schema);
 		const tableIndex = buildManifestIndex(manifest);
 		const posts = manifestTable(manifest, "posts");
@@ -90,6 +90,6 @@ describe("SQLite json_object hydration", () => {
 				],
 				plan,
 			),
-		).toThrow(InvalidInputError);
+		).toThrow(NeoOrmInputError);
 	});
 });

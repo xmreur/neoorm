@@ -59,6 +59,12 @@ export function queryError(
 		...(ctx.migrationHint !== undefined
 			? { migrationHint: ctx.migrationHint }
 			: {}),
+		...(ctx.fields !== undefined ? { fields: ctx.fields } : {}),
+		...(ctx.referencedTable !== undefined
+			? { referencedTable: ctx.referencedTable }
+			: {}),
+		...(ctx.action !== undefined ? { action: ctx.action } : {}),
+		...(ctx.value !== undefined ? { value: ctx.value } : {}),
 		...(suggestions && suggestions.length > 0 ? { suggestions } : {}),
 	};
 	return createQueryError(context, cause);

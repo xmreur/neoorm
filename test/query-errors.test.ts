@@ -182,11 +182,9 @@ describe("query errors", () => {
 		} catch (err) {
 			expect(err).toBeInstanceOf(NeoOrmQueryError);
 			const queryErr = err as NeoOrmQueryError;
-			expect(queryErr.context.operation).toBe("insert");
-			expect(queryErr.context.tableAccessor).toBe("users");
-			expect(queryErr.context.detail).toContain(
-				"RETURNING returned no row",
-			);
+			expect(queryErr.operation).toBe("insert");
+			expect(queryErr.table).toBe("users");
+			expect(queryErr.detail).toContain("RETURNING returned no row");
 			expect(queryErr.message).toContain("users");
 		}
 	});
@@ -208,14 +206,12 @@ describe("query errors", () => {
 				data: { emailAddress: "a@example.com", name: "Alice" },
 			}),
 		).rejects.toMatchObject({
-			name: "SchemaDriftError",
+			name: "NeoOrmDriftError",
 			cause: pgError,
 			code: QueryErrorCode.relation_not_found,
-			context: {
-				operation: "insert",
-				tableAccessor: "users",
-				pgCode: "42P01",
-			},
+			driverCode: "42P01",
+			operation: "insert",
+			table: "users",
 		});
 	});
 
@@ -257,7 +253,7 @@ describe("query errors", () => {
 		} catch (err) {
 			expect(err).toBeInstanceOf(NeoOrmQueryError);
 			const queryErr = err as NeoOrmQueryError;
-			expect(queryErr.context.migrationHint).toContain("20240101_init");
+			expect(queryErr.migration).toContain("20240101_init");
 		}
 	});
 });
