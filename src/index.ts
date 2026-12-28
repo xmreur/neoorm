@@ -7,10 +7,13 @@
  */
 export {
 	buildDownSql,
+	detectColumnRenameCandidates,
+	detectTableRenameCandidates,
 	diffManifest,
 	emptyManifest,
 	explainNoMigrationSql,
 	formatDestructiveWarnings,
+	invertRenameHints,
 	resolveMigrationSql,
 } from "./codegen/diff-manifest.js";
 export type {
@@ -41,12 +44,16 @@ export { mysqlDialect } from "./dialect/mysql.js";
 export { postgresDialect } from "./dialect/postgres.js";
 export { sqliteDialect } from "./dialect/sqlite.js";
 export type {
+	ColumnRenameCandidateGroup,
+	DiffManifestOptions,
 	Manifest,
 	ManifestColumn,
 	ManifestForeignKey,
 	ManifestManyToMany,
 	ManifestRelation,
 	ManifestTable,
+	RenameHints,
+	TableRenameCandidates,
 } from "./dialect/types.js";
 export { introspectToManifest } from "./introspect/to-manifest.js";
 export type {

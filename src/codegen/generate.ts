@@ -6,7 +6,12 @@ import { fileURLToPath } from "node:url";
 import type { DatabaseProvider } from "../datasource-provider.js";
 import { applySchemaToManifest } from "../dialect/postgres.js";
 import { dialectForProvider } from "../dialect/resolve.js";
-import type { DestructiveChange, Dialect, Manifest } from "../dialect/types.js";
+import type {
+	DestructiveChange,
+	Dialect,
+	Manifest,
+	RenameHints,
+} from "../dialect/types.js";
 import { pluginModulesForClient } from "../plugins/registry.js";
 import type { NeoOrmPlugin } from "../plugins/types.js";
 import { schemaError } from "../runtime/error-builders.js";
@@ -436,6 +441,7 @@ export async function writeMigration(
 		prev?: Manifest | null;
 		next?: Manifest;
 		dialect?: Dialect;
+		renames?: RenameHints;
 	},
 ): Promise<string | null> {
 	if (sql.length === 0) return null;
@@ -458,7 +464,12 @@ export async function writeMigration(
 
 	if (options?.next) {
 		const prev = options.prev ?? null;
-		const downPlan = planDownSql(prev, options.next, options.dialect);
+		const downPlan = planDownSql(
+			prev,
+			options.next,
+			options.dialect,
+			options.renames,
+		);
 		if (downPlan.blocked.length === 0) {
 			await writeFile(
 				join(migrationDir, "down.sql"),
@@ -504,6 +515,7 @@ export async function writeGeneratedFiles(
 		zod?: boolean;
 		typebox?: boolean;
 		elysia?: boolean;
+		renames?: RenameHints;
 	},
 ): Promise<{ migrationName: string | null; warnings: string[] }> {
 	await mkdir(outDir, { recursive: true });
@@ -591,7 +603,7 @@ export async function writeGeneratedFiles(
 
 	const warnings: string[] = [];
 	if (migrationSql.length > 0) {
-		const downPlan = planDownSql(prev, manifest, dialect);
+		const downPlan = planDownSql(prev, manifest, dialect, options?.renames);
 		if (downPlan.blocked.length > 0) {
 			const details = downPlan.blocked
 				.map((change) => change.detail)
@@ -607,6 +619,7 @@ export async function writeGeneratedFiles(
 		next: manifest,
 		...(dialect ? { dialect } : {}),
 		...(options?.name ? { name: options.name } : {}),
+		...(options?.renames ? { renames: options.renames } : {}),
 	});
 
 	return { migrationName, warnings };
@@ -632,6 +645,7 @@ export type GenerateOptions = {
 	zod?: boolean;
 	typebox?: boolean;
 	elysia?: boolean;
+	renames?: RenameHints;
 };
 
 export type CompileSchemaOptions = Omit<GenerateOptions, "acceptDataLoss">;
@@ -741,13 +755,17 @@ async function computeMigrationPreview(
 	const schemaChanged =
 		!prev || hashManifest(prev) !== hashManifest(manifest);
 	const dialect = dialectForProvider(options.provider);
-	const manifestDiff = diffManifest(prev, manifest, dialect);
+	const diffOptions = options.renames
+		? { renames: options.renames }
+		: undefined;
+	const manifestDiff = diffManifest(prev, manifest, dialect, diffOptions);
 	const { sql, blocked } = resolveMigrationSql(
 		manifestDiff,
 		prev,
 		manifest,
 		options.acceptDataLoss ?? false,
 		dialect,
+		diffOptions,
 	);
 
 	const allWarnings = [...warnings];
@@ -910,6 +928,7 @@ async function generateFromSchemaInner(
 			...(options.zod === true ? { zod: true } : {}),
 			...(options.typebox === true ? { typebox: true } : {}),
 			...(options.elysia === true ? { elysia: true } : {}),
+			...(options.renames ? { renames: options.renames } : {}),
 		},
 	);
 

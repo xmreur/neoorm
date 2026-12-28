@@ -7,7 +7,8 @@ import {
 	isMissingMigrationNameError,
 	readSnapshot,
 } from "../codegen/generate.js";
-import type { Dialect } from "../dialect/types.js";
+import { mergeRenameHints } from "../codegen/rename-prompt.js";
+import type { Dialect, Manifest, RenameHints } from "../dialect/types.js";
 import type { DatabaseClient } from "../runtime/driver.js";
 import { withMigrateDevLock } from "./dev-lock.js";
 import { migrateDeploy, reconcilePendingCreates } from "./runner.js";
@@ -31,6 +32,11 @@ export type MigrateDevOptions = {
 	outDir: string;
 	generateOptions: GenerateOptions;
 	promptMigrationName?: () => Promise<string>;
+	promptRenames?: (
+		prev: Manifest | null,
+		next: Manifest,
+		initial?: RenameHints,
+	) => Promise<RenameHints | undefined>;
 	onProgress: (event: MigrateDevEvent) => void;
 };
 
@@ -84,16 +90,33 @@ export async function runMigrateDev(
 			onProgress({ type: "no-pending" });
 		}
 
+		const latestSnapshot = await readSnapshot(outDir);
+		let resolvedGenerateOptions = generateOptions;
+		if (options.promptRenames && latestSnapshot) {
+			const prompted = await options.promptRenames(
+				latestSnapshot,
+				compiled.manifest,
+				generateOptions.renames,
+			);
+			const merged = mergeRenameHints(generateOptions.renames, prompted);
+			if (merged) {
+				resolvedGenerateOptions = {
+					...generateOptions,
+					renames: merged,
+				};
+			}
+		}
+
 		let generated: GenerateResult;
 		try {
 			generated = await generateFromSchema(
 				schemaPath,
 				outDir,
-				generateOptions,
+				resolvedGenerateOptions,
 			);
 		} catch (err) {
 			if (
-				generateOptions.name ||
+				resolvedGenerateOptions.name ||
 				!options.promptMigrationName ||
 				!isMissingMigrationNameError(err)
 			) {
@@ -101,7 +124,7 @@ export async function runMigrateDev(
 			}
 			const name = await options.promptMigrationName();
 			generated = await generateFromSchema(schemaPath, outDir, {
-				...generateOptions,
+				...resolvedGenerateOptions,
 				name,
 			});
 		}
