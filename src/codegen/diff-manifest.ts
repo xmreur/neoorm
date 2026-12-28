@@ -13,9 +13,11 @@ import { isMysqlFamilyDialect } from "../dialect/resolve.js";
 import { manifestIndexKeys } from "../dialect/shared.js";
 import type {
 	ColumnAlter,
+	ColumnRenameCandidateGroup,
 	DestructiveChange,
 	DestructiveChangeKind,
 	Dialect,
+	DiffManifestOptions,
 	FkChange,
 	Manifest,
 	ManifestColumn,
@@ -23,7 +25,9 @@ import type {
 	ManifestForeignKey,
 	ManifestIndex,
 	ManifestTable,
+	RenameHints,
 	TableDiff,
+	TableRenameCandidates,
 } from "../dialect/types.js";
 import { schemaError } from "../runtime/error-builders.js";
 import { SchemaErrorCode } from "../runtime/error-codes.js";
@@ -307,23 +311,46 @@ function indexSignature(index: ManifestIndex): string {
 	return `${index.unique ? "u" : "n"}:${index.using ?? "btree"}:${index.opclass ?? ""}:${indexWithSignature(index)}:${indexKeySignature(index)}:${index.whereSql ?? ""}`;
 }
 
+function rewriteIndexForRenamedColumns(
+	index: ManifestIndex,
+	renamedCols?: ReadonlyMap<string, string>,
+): ManifestIndex {
+	if (!renamedCols || renamedCols.size === 0) return index;
+	const columns = index.columns.map((col) => renamedCols.get(col) ?? col);
+	const keys = index.keys?.map((key) =>
+		key.sqlName !== undefined
+			? { ...key, sqlName: renamedCols.get(key.sqlName) ?? key.sqlName }
+			: key,
+	);
+	return {
+		...index,
+		columns,
+		...(keys !== undefined ? { keys } : {}),
+	};
+}
+
 function diffIndexes(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
+	renamedCols?: ReadonlyMap<string, string>,
 ): {
 	addIndexes: ManifestIndex[];
 	dropIndexes: string[];
 	renameIndexes: Array<{ from: string; to: string; index: ManifestIndex }>;
 } {
+	const prevEntries = prevTable.indexes.map((idx) => ({
+		sqlName: indexSqlName(prevTable, idx),
+		normalized: rewriteIndexForRenamedColumns(idx, renamedCols),
+	}));
 	const prevBySqlName = new Map(
-		prevTable.indexes.map((idx) => [indexSqlName(prevTable, idx), idx]),
+		prevEntries.map((entry) => [entry.sqlName, entry.normalized]),
 	);
 	const nextBySqlName = new Map(
 		nextTable.indexes.map((idx) => [indexSqlName(nextTable, idx), idx]),
 	);
 
 	const prevBySignature = new Map(
-		prevTable.indexes.map((idx) => [indexSignature(idx), idx]),
+		prevEntries.map((entry) => [indexSignature(entry.normalized), entry]),
 	);
 	const nextBySignature = new Map(
 		nextTable.indexes.map((idx) => [indexSignature(idx), idx]),
@@ -350,18 +377,19 @@ function diffIndexes(
 		}
 
 		const prevBySig = prevBySignature.get(indexSignature(nextIdx));
-		const prevSql = prevBySig
-			? indexSqlName(prevTable, prevBySig)
-			: undefined;
+		const prevSql = prevBySig?.sqlName;
 		if (prevBySig && prevSql && !matchedPrevSqlNames.has(prevSql)) {
 			matchedPrevSqlNames.add(prevSql);
-			if (indexesEqual(prevBySig, nextIdx) && prevSql !== sqlName) {
+			if (
+				indexesEqual(prevBySig.normalized, nextIdx) &&
+				prevSql !== sqlName
+			) {
 				renameIndexes.push({
 					from: prevSql,
 					to: sqlName,
 					index: nextIdx,
 				});
-			} else if (!indexesEqual(prevBySig, nextIdx)) {
+			} else if (!indexesEqual(prevBySig.normalized, nextIdx)) {
 				dropIndexes.push(prevSql);
 				addIndexes.push(nextIdx);
 			}
@@ -384,28 +412,39 @@ function diffIndexes(
 function rewriteFkTarget(
 	target: string,
 	renamedSql: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): string {
 	const { tableSql, columnSql } = parseFkTarget(target);
-	const nextTable = renamedSql.get(tableSql);
-	if (!nextTable) return target;
-	return `${nextTable}.${columnSql}`;
+	const nextTable = renamedSql.get(tableSql) ?? tableSql;
+	const nextCol =
+		renamedColsByTable?.get(nextTable)?.get(columnSql) ?? columnSql;
+	if (nextTable === tableSql && nextCol === columnSql) return target;
+	return `${nextTable}.${nextCol}`;
 }
 
 function fkTargetsEqual(
 	prev: string | undefined,
 	next: string | undefined,
 	renamedSql: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): boolean {
 	if (prev === undefined || next === undefined) return prev === next;
-	return rewriteFkTarget(prev, renamedSql) === next;
+	return rewriteFkTarget(prev, renamedSql, renamedColsByTable) === next;
 }
 
 function diffForeignKeys(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
 	renamedSql: ReadonlyMap<string, string>,
+	renamedCols?: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): FkChange[] {
-	const prevFks = new Map(fkColumns(prevTable).map((c) => [c.sqlName, c]));
+	const prevFks = new Map(
+		fkColumns(prevTable).map((c) => [
+			renamedCols?.get(c.sqlName) ?? c.sqlName,
+			c,
+		]),
+	);
 	const nextFks = new Map(fkColumns(nextTable).map((c) => [c.sqlName, c]));
 	const changes: FkChange[] = [];
 
@@ -430,7 +469,12 @@ function diffForeignKeys(
 		}
 
 		if (
-			!fkTargetsEqual(prevCol.fkTarget, nextCol.fkTarget, renamedSql) ||
+			!fkTargetsEqual(
+				prevCol.fkTarget,
+				nextCol.fkTarget,
+				renamedSql,
+				renamedColsByTable,
+			) ||
 			!onDeleteEqual(prevCol.onDelete, nextCol.onDelete) ||
 			!onUpdateEqual(prevCol.onUpdate, nextCol.onUpdate) ||
 			!deferrableEqual(prevCol.deferrable, nextCol.deferrable)
@@ -454,7 +498,7 @@ function diffForeignKeys(
 				column: sqlName,
 				drop:
 					prevCol.fkConstraintName ??
-					resolveFkConstraintName(prevTable.sqlName, sqlName),
+					resolveFkConstraintName(prevTable.sqlName, prevCol.sqlName),
 				add,
 			});
 		}
@@ -463,15 +507,23 @@ function diffForeignKeys(
 	for (const [sqlName, prevCol] of prevFks) {
 		if (!nextFks.has(sqlName)) {
 			changes.push({
-				column: sqlName,
+				column: prevCol.sqlName,
 				drop:
 					prevCol.fkConstraintName ??
-					resolveFkConstraintName(prevTable.sqlName, sqlName),
+					resolveFkConstraintName(prevTable.sqlName, prevCol.sqlName),
 			});
 		}
 	}
 
-	changes.push(...diffCompositeForeignKeys(prevTable, nextTable, renamedSql));
+	changes.push(
+		...diffCompositeForeignKeys(
+			prevTable,
+			nextTable,
+			renamedSql,
+			renamedCols,
+			renamedColsByTable,
+		),
+	);
 	return changes;
 }
 
@@ -491,13 +543,22 @@ function compositeFksEqual(
 	a: ManifestForeignKey,
 	b: ManifestForeignKey,
 	renamedSql: ReadonlyMap<string, string>,
+	renamedCols?: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): boolean {
+	const nextTargetTable = renamedSql.get(a.targetTable) ?? a.targetTable;
+	const targetColRenames = renamedColsByTable?.get(nextTargetTable);
 	return (
 		a.columns.length === b.columns.length &&
-		a.columns.every((col, i) => col === b.columns[i]) &&
-		(renamedSql.get(a.targetTable) ?? a.targetTable) === b.targetTable &&
+		a.columns.every(
+			(col, i) => (renamedCols?.get(col) ?? col) === b.columns[i],
+		) &&
+		nextTargetTable === b.targetTable &&
 		a.targetColumns.length === b.targetColumns.length &&
-		a.targetColumns.every((col, i) => col === b.targetColumns[i]) &&
+		a.targetColumns.every(
+			(col, i) =>
+				(targetColRenames?.get(col) ?? col) === b.targetColumns[i],
+		) &&
 		onDeleteEqual(a.onDelete, b.onDelete) &&
 		onUpdateEqual(a.onUpdate, b.onUpdate) &&
 		deferrableEqual(a.deferrable, b.deferrable)
@@ -508,6 +569,8 @@ function diffCompositeForeignKeys(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
 	renamedSql: ReadonlyMap<string, string>,
+	renamedCols?: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): FkChange[] {
 	const prevByName = new Map(
 		(prevTable.foreignKeys ?? []).map((fk) => [fk.name, fk]),
@@ -528,7 +591,15 @@ function diffCompositeForeignKeys(
 			});
 			continue;
 		}
-		if (!compositeFksEqual(prevFk, nextFk, renamedSql)) {
+		if (
+			!compositeFksEqual(
+				prevFk,
+				nextFk,
+				renamedSql,
+				renamedCols,
+				renamedColsByTable,
+			)
+		) {
 			changes.push({
 				column: firstCol,
 				columns: nextFk.columns,
@@ -618,34 +689,76 @@ function buildColumnAlter(
 	return hasAlter ? alter : null;
 }
 
+function resolveTableColumnRenameMap(
+	prevTable: ManifestTable,
+	nextTable: ManifestTable,
+	explicitColumnRenames?: ReadonlyMap<string, string>,
+): Map<string, string> {
+	const prevByTs = new Map(prevTable.columns.map((c) => [c.tsName, c]));
+	const prevBySql = new Map(prevTable.columns.map((c) => [c.sqlName, c]));
+	const nextBySql = new Map(nextTable.columns.map((c) => [c.sqlName, c]));
+
+	const renamedCols = new Map<string, string>();
+	const renameTo = new Set<string>();
+
+	for (const nextCol of nextTable.columns) {
+		const prevCol = prevByTs.get(nextCol.tsName);
+		if (prevCol && prevCol.sqlName !== nextCol.sqlName) {
+			renamedCols.set(prevCol.sqlName, nextCol.sqlName);
+			renameTo.add(nextCol.sqlName);
+		}
+	}
+
+	if (explicitColumnRenames) {
+		for (const [from, to] of explicitColumnRenames) {
+			if (from === to) continue;
+			if (!prevBySql.has(from) || !nextBySql.has(to)) continue;
+			if (renamedCols.has(from) || renameTo.has(to)) continue;
+			if (prevBySql.has(to) || nextBySql.has(from)) continue;
+			renamedCols.set(from, to);
+			renameTo.add(to);
+		}
+	}
+
+	return renamedCols;
+}
+
 function diffColumns(
 	prevTable: ManifestTable,
 	nextTable: ManifestTable,
 	prevManifest?: Manifest,
 	nextManifest?: Manifest,
 	dialect: Dialect = postgresDialect,
+	explicitColumnRenames?: ReadonlyMap<string, string>,
 ): {
 	addColumns: ManifestColumn[];
 	dropColumns: string[];
 	renameColumns: Array<{ from: string; to: string }>;
 	alterColumns: ColumnAlter[];
+	renamedCols: Map<string, string>;
 } {
 	const prevByTs = new Map(prevTable.columns.map((c) => [c.tsName, c]));
 	const nextByTs = new Map(nextTable.columns.map((c) => [c.tsName, c]));
 	const prevBySql = new Map(prevTable.columns.map((c) => [c.sqlName, c]));
 	const nextBySql = new Map(nextTable.columns.map((c) => [c.sqlName, c]));
 
+	const renamedCols = resolveTableColumnRenameMap(
+		prevTable,
+		nextTable,
+		explicitColumnRenames,
+	);
 	const renameColumns: Array<{ from: string; to: string }> = [];
 	const renameFrom = new Set<string>();
 	const renameTo = new Set<string>();
+	const renamedPrevByNextSql = new Map<string, ManifestColumn>();
 
-	for (const nextCol of nextTable.columns) {
-		const prevCol = prevByTs.get(nextCol.tsName);
-		if (prevCol && prevCol.sqlName !== nextCol.sqlName) {
-			renameColumns.push({ from: prevCol.sqlName, to: nextCol.sqlName });
-			renameFrom.add(prevCol.sqlName);
-			renameTo.add(nextCol.sqlName);
-		}
+	for (const [from, to] of renamedCols) {
+		const prevCol = prevBySql.get(from);
+		if (!prevCol) continue;
+		renameColumns.push({ from, to });
+		renameFrom.add(from);
+		renameTo.add(to);
+		renamedPrevByNextSql.set(to, prevCol);
 	}
 
 	const addColumns: ManifestColumn[] = [];
@@ -666,7 +779,9 @@ function diffColumns(
 
 	const alterColumns: ColumnAlter[] = [];
 	for (const nextCol of nextTable.columns) {
-		const prevCol = prevByTs.get(nextCol.tsName);
+		const prevCol =
+			renamedPrevByNextSql.get(nextCol.sqlName) ??
+			prevByTs.get(nextCol.tsName);
 		if (!prevCol) continue;
 
 		const alterSqlName =
@@ -687,7 +802,13 @@ function diffColumns(
 		}
 	}
 
-	return { addColumns, dropColumns, renameColumns, alterColumns };
+	return {
+		addColumns,
+		dropColumns,
+		renameColumns,
+		alterColumns,
+		renamedCols,
+	};
 }
 
 function diffTable(
@@ -697,6 +818,8 @@ function diffTable(
 	nextManifest?: Manifest,
 	dialect: Dialect = postgresDialect,
 	renamedSql: ReadonlyMap<string, string> = new Map(),
+	explicitColumnRenames?: ReadonlyMap<string, string>,
+	renamedColsByTable?: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): TableDiff | null {
 	if (!prevTable && nextTable) {
 		return {
@@ -722,15 +845,32 @@ function diffTable(
 		prevManifest,
 		nextManifest,
 		dialect,
+		explicitColumnRenames,
 	);
-	const { addColumns, dropColumns, renameColumns, alterColumns } = columnDiff;
+	const {
+		addColumns,
+		dropColumns,
+		renameColumns,
+		alterColumns,
+		renamedCols,
+	} = columnDiff;
 	const { addIndexes, dropIndexes, renameIndexes } = diffIndexes(
 		prevTable,
 		nextTable,
+		renamedCols,
 	);
-	const fkChanges = diffForeignKeys(prevTable, nextTable, renamedSql);
+	const fkChanges = diffForeignKeys(
+		prevTable,
+		nextTable,
+		renamedSql,
+		renamedCols,
+		renamedColsByTable,
+	);
+	const mappedPrevPk = prevTable.primaryKey.map(
+		(col) => renamedCols.get(col) ?? col,
+	);
 	const primaryKeyChanged = !primaryKeysEqual(
-		prevTable.primaryKey,
+		mappedPrevPk,
 		nextTable.primaryKey,
 	);
 	const prevSchema = resolvePgSchemaName(prevTable.schemaName);
@@ -804,9 +944,16 @@ function classifyDestructive(
 		});
 	}
 
+	const renamedColMap = new Map(
+		(diff.renameColumns ?? []).map((rename) => [rename.from, rename.to]),
+	);
+	const mappedPrevPk = prevTable?.primaryKey.map(
+		(col) => renamedColMap.get(col) ?? col,
+	);
 	if (
 		prevTable &&
-		!primaryKeysEqual(prevTable.primaryKey, diff.table.primaryKey)
+		mappedPrevPk &&
+		!primaryKeysEqual(mappedPrevPk, diff.table.primaryKey)
 	) {
 		const from = prevTable.primaryKey.join(", ");
 		const to = diff.table.primaryKey.join(", ");
@@ -1433,12 +1580,18 @@ function tableSqlKey(table: ManifestTable): string {
 	return `${table.schemaName ?? ""}\0${table.sqlName}`;
 }
 
-/** Old SQL name → new SQL name for accessor renames that are unambiguous. */
+type TableRenamePair = {
+	prevTable: ManifestTable;
+	nextTable: ManifestTable;
+};
+
+/** Old SQL name → new SQL name for accessor renames and explicit rename hints. */
 function tableRenameSqlMap(
 	prev: Manifest,
 	next: Manifest,
+	explicitTableRenames?: Record<string, string>,
 ): {
-	byAccessor: Map<string, ManifestTable>;
+	pairs: TableRenamePair[];
 	renamedSql: Map<string, string>;
 } {
 	const prevByKey = new Map<string, string>();
@@ -1450,7 +1603,10 @@ function tableRenameSqlMap(
 		nextByKey.set(tableSqlKey(table), accessor);
 	}
 
-	const byAccessor = new Map<string, ManifestTable>();
+	const pairs: TableRenamePair[] = [];
+	const usedPrevKeys = new Set<string>();
+	const usedNextKeys = new Set<string>();
+
 	for (const [accessor, nextTable] of Object.entries(next.tables)) {
 		const prevTable = prev.tables[accessor];
 		if (!prevTable) continue;
@@ -1463,41 +1619,282 @@ function tableRenameSqlMap(
 		if (nextOwnerOfPrev !== undefined && nextOwnerOfPrev !== accessor) {
 			continue;
 		}
-		byAccessor.set(accessor, prevTable);
+		pairs.push({ prevTable, nextTable });
+		usedPrevKeys.add(tableSqlKey(prevTable));
+		usedNextKeys.add(tableSqlKey(nextTable));
+	}
+
+	if (explicitTableRenames) {
+		const prevBySql = tablesBySqlName(prev);
+		const nextBySql = tablesBySqlName(next);
+		for (const [fromSql, toSql] of Object.entries(explicitTableRenames)) {
+			if (fromSql === toSql) continue;
+			const prevTable = prevBySql.get(fromSql);
+			const nextTable = nextBySql.get(toSql);
+			if (!prevTable || !nextTable) continue;
+			const prevKey = tableSqlKey(prevTable);
+			const nextKey = tableSqlKey(nextTable);
+			if (usedPrevKeys.has(prevKey) || usedNextKeys.has(nextKey))
+				continue;
+			// Do not treat as a rename if either SQL name still exists unchanged.
+			if (prevBySql.has(toSql) || nextBySql.has(fromSql)) continue;
+			pairs.push({ prevTable, nextTable });
+			usedPrevKeys.add(prevKey);
+			usedNextKeys.add(nextKey);
+		}
 	}
 
 	const oldNameCount = new Map<string, number>();
-	for (const prevTable of byAccessor.values()) {
+	for (const { prevTable } of pairs) {
 		oldNameCount.set(
 			prevTable.sqlName,
 			(oldNameCount.get(prevTable.sqlName) ?? 0) + 1,
 		);
 	}
 	const renamedSql = new Map<string, string>();
-	for (const [accessor, prevTable] of byAccessor) {
+	for (const { prevTable, nextTable } of pairs) {
 		if ((oldNameCount.get(prevTable.sqlName) ?? 0) !== 1) continue;
-		const nextTable = next.tables[accessor];
-		if (!nextTable) continue;
 		renamedSql.set(prevTable.sqlName, nextTable.sqlName);
 	}
-	return { byAccessor, renamedSql };
+	return { pairs, renamedSql };
+}
+
+function explicitColumnRenamesForTable(
+	renames: RenameHints | undefined,
+	prevTable: ManifestTable,
+	nextTable: ManifestTable,
+): Map<string, string> | undefined {
+	const raw =
+		renames?.columns?.[nextTable.sqlName] ??
+		renames?.columns?.[prevTable.sqlName];
+	if (!raw) return undefined;
+	const map = new Map<string, string>();
+	for (const [from, to] of Object.entries(raw)) {
+		map.set(from, to);
+	}
+	return map.size > 0 ? map : undefined;
+}
+
+/**
+ * Find unmatched dropped and added tables that could be table renames.
+ * Tables already matched by SQL name or by stable accessor are excluded.
+ */
+export function detectTableRenameCandidates(
+	prev: Manifest | null,
+	next: Manifest,
+	resolvedTableRenames?: Record<string, string>,
+): TableRenameCandidates {
+	if (!prev) return { dropped: [], added: [] };
+	const { pairs } = tableRenameSqlMap(prev, next, resolvedTableRenames);
+	const consumedPrev = new Set(pairs.map((p) => tableSqlKey(p.prevTable)));
+	const consumedNext = new Set(pairs.map((p) => tableSqlKey(p.nextTable)));
+
+	const prevBySql = tablesBySqlName(prev);
+	const nextBySql = tablesBySqlName(next);
+
+	const dropped: ManifestTable[] = [];
+	for (const prevTable of prevBySql.values()) {
+		if (consumedPrev.has(tableSqlKey(prevTable))) continue;
+		if (nextBySql.has(prevTable.sqlName)) continue;
+		dropped.push(prevTable);
+	}
+
+	const added: ManifestTable[] = [];
+	for (const nextTable of nextBySql.values()) {
+		if (consumedNext.has(tableSqlKey(nextTable))) continue;
+		if (prevBySql.has(nextTable.sqlName)) continue;
+		added.push(nextTable);
+	}
+
+	if (dropped.length === 0 || added.length === 0) {
+		return { dropped: [], added: [] };
+	}
+	return { dropped, added };
+}
+
+/**
+ * Find unmatched dropped and added columns within each matched table pair
+ * (including tables matched via `tableRenames`) that could be column renames.
+ */
+export function detectColumnRenameCandidates(
+	prev: Manifest | null,
+	next: Manifest,
+	renames?: RenameHints,
+): ColumnRenameCandidateGroup[] {
+	if (!prev) return [];
+	const { pairs } = tableRenameSqlMap(prev, next, renames?.tables);
+	const consumedPrev = new Set(pairs.map((p) => tableSqlKey(p.prevTable)));
+	const consumedNext = new Set(pairs.map((p) => tableSqlKey(p.nextTable)));
+
+	const matchedPairs: TableRenamePair[] = [...pairs];
+	const prevBySql = tablesBySqlName(prev);
+	const nextBySql = tablesBySqlName(next);
+	for (const [sqlName, nextTable] of nextBySql) {
+		const prevTable = prevBySql.get(sqlName);
+		if (!prevTable) continue;
+		if (
+			consumedPrev.has(tableSqlKey(prevTable)) ||
+			consumedNext.has(tableSqlKey(nextTable))
+		) {
+			continue;
+		}
+		matchedPairs.push({ prevTable, nextTable });
+	}
+
+	const groups: ColumnRenameCandidateGroup[] = [];
+	for (const { prevTable, nextTable } of matchedPairs) {
+		const explicitCols = explicitColumnRenamesForTable(
+			renames,
+			prevTable,
+			nextTable,
+		);
+		const renamedCols = resolveTableColumnRenameMap(
+			prevTable,
+			nextTable,
+			explicitCols,
+		);
+		const renameTo = new Set(renamedCols.values());
+		const prevByTs = new Map(prevTable.columns.map((c) => [c.tsName, c]));
+		const nextByTs = new Map(nextTable.columns.map((c) => [c.tsName, c]));
+		const prevBySqlCol = new Map(
+			prevTable.columns.map((c) => [c.sqlName, c]),
+		);
+		const nextBySqlCol = new Map(
+			nextTable.columns.map((c) => [c.sqlName, c]),
+		);
+
+		const dropped = prevTable.columns.filter(
+			(col) =>
+				!renamedCols.has(col.sqlName) &&
+				!nextBySqlCol.has(col.sqlName) &&
+				!nextByTs.has(col.tsName),
+		);
+		const added = nextTable.columns.filter(
+			(col) =>
+				!renameTo.has(col.sqlName) &&
+				!prevBySqlCol.has(col.sqlName) &&
+				!prevByTs.has(col.tsName),
+		);
+		if (dropped.length > 0 && added.length > 0) {
+			groups.push({
+				tableSqlName: nextTable.sqlName,
+				prevTableSqlName: prevTable.sqlName,
+				dropped,
+				added,
+			});
+		}
+	}
+
+	return groups;
+}
+
+/** Invert `RenameHints` so a reverse diff (`next` → `prev`) emits reverse renames. */
+export function invertRenameHints(
+	renames?: RenameHints,
+): RenameHints | undefined {
+	if (!renames) return undefined;
+	const tables: Record<string, string> = {};
+	const newToOldTable = new Map<string, string>();
+	if (renames.tables) {
+		for (const [oldName, newName] of Object.entries(renames.tables)) {
+			tables[newName] = oldName;
+			newToOldTable.set(newName, oldName);
+		}
+	}
+	const columns: Record<string, Record<string, string>> = {};
+	if (renames.columns) {
+		for (const [tableName, colMap] of Object.entries(renames.columns)) {
+			const prevTableName = newToOldTable.get(tableName) ?? tableName;
+			const invertedCols: Record<string, string> = {};
+			for (const [oldCol, newCol] of Object.entries(colMap)) {
+				invertedCols[newCol] = oldCol;
+			}
+			if (Object.keys(invertedCols).length > 0) {
+				columns[prevTableName] = invertedCols;
+			}
+		}
+	}
+	const hasTables = Object.keys(tables).length > 0;
+	const hasColumns = Object.keys(columns).length > 0;
+	if (!hasTables && !hasColumns) return undefined;
+	return {
+		...(hasTables ? { tables } : {}),
+		...(hasColumns ? { columns } : {}),
+	};
 }
 
 function diffManifestTables(
 	prev: Manifest,
 	next: Manifest,
 	dialect: Dialect,
+	renames?: RenameHints,
 ): TableDiff[] {
-	const { byAccessor, renamedSql } = tableRenameSqlMap(prev, next);
+	const { pairs, renamedSql } = tableRenameSqlMap(
+		prev,
+		next,
+		renames?.tables,
+	);
 	const consumedPrev = new Set<string>();
 	const consumedNext = new Set<string>();
-	const diffs: TableDiff[] = [];
 
-	for (const [accessor, prevTable] of byAccessor) {
-		const nextTable = next.tables[accessor];
-		if (!nextTable) continue;
+	const prevBySql = tablesBySqlName(prev);
+	const nextBySql = tablesBySqlName(next);
+
+	for (const { prevTable, nextTable } of pairs) {
 		consumedPrev.add(tableSqlKey(prevTable));
 		consumedNext.add(tableSqlKey(nextTable));
+	}
+
+	// Precompute column rename maps for every matched table so cross-table FK
+	// target checks can resolve renamed referenced columns too.
+	const renamedColsByTable = new Map<string, Map<string, string>>();
+	for (const { prevTable, nextTable } of pairs) {
+		const explicitCols = explicitColumnRenamesForTable(
+			renames,
+			prevTable,
+			nextTable,
+		);
+		const map = resolveTableColumnRenameMap(
+			prevTable,
+			nextTable,
+			explicitCols,
+		);
+		if (map.size > 0) {
+			renamedColsByTable.set(nextTable.sqlName, map);
+		}
+	}
+	for (const [sqlName, nextTable] of nextBySql) {
+		const prevTable = prevBySql.get(sqlName);
+		if (!prevTable) continue;
+		if (
+			consumedPrev.has(tableSqlKey(prevTable)) ||
+			consumedNext.has(tableSqlKey(nextTable))
+		) {
+			continue;
+		}
+		const explicitCols = explicitColumnRenamesForTable(
+			renames,
+			prevTable,
+			nextTable,
+		);
+		const map = resolveTableColumnRenameMap(
+			prevTable,
+			nextTable,
+			explicitCols,
+		);
+		if (map.size > 0) {
+			renamedColsByTable.set(nextTable.sqlName, map);
+		}
+	}
+
+	const diffs: TableDiff[] = [];
+
+	for (const { prevTable, nextTable } of pairs) {
+		const explicitCols = explicitColumnRenamesForTable(
+			renames,
+			prevTable,
+			nextTable,
+		);
 		const diff = diffTable(
 			prevTable,
 			nextTable,
@@ -1505,6 +1902,8 @@ function diffManifestTables(
 			next,
 			dialect,
 			renamedSql,
+			explicitCols,
+			renamedColsByTable,
 		);
 		diffs.push({
 			...(diff ?? {
@@ -1515,8 +1914,6 @@ function diffManifestTables(
 		});
 	}
 
-	const prevBySql = tablesBySqlName(prev);
-	const nextBySql = tablesBySqlName(next);
 	const allSqlNames = new Set([...prevBySql.keys(), ...nextBySql.keys()]);
 	for (const sqlName of allSqlNames) {
 		const prevTable = prevBySql.get(sqlName);
@@ -1530,6 +1927,14 @@ function diffManifestTables(
 				? undefined
 				: nextTable;
 		if (!prevForDiff && !nextForDiff) continue;
+		const explicitCols =
+			prevForDiff && nextForDiff
+				? explicitColumnRenamesForTable(
+						renames,
+						prevForDiff,
+						nextForDiff,
+					)
+				: undefined;
 		const diff = diffTable(
 			prevForDiff,
 			nextForDiff,
@@ -1537,6 +1942,8 @@ function diffManifestTables(
 			next,
 			dialect,
 			renamedSql,
+			explicitCols,
+			renamedColsByTable,
 		);
 		if (diff) diffs.push(diff);
 	}
@@ -1548,6 +1955,7 @@ export function diffManifest(
 	prev: Manifest | null,
 	next: Manifest,
 	dialect: Dialect = postgresDialect,
+	options?: DiffManifestOptions,
 ): ManifestDiff {
 	if (!prev) {
 		const sql: string[] = [];
@@ -1584,7 +1992,12 @@ export function diffManifest(
 		return { isInitial: true, sql, destructive: [] };
 	}
 
-	const tableDiffs = diffManifestTables(prev, next, dialect);
+	const tableDiffs = diffManifestTables(
+		prev,
+		next,
+		dialect,
+		options?.renames,
+	);
 	const destructive: DestructiveChange[] = [];
 
 	const prevExtensions = new Set(prev.extensions ?? []);
@@ -1597,11 +2010,14 @@ export function diffManifest(
 
 	for (const diff of tableDiffs) {
 		const prevTable = diff.renameFromSqlName
-			? Object.values(prev.tables).find(
+			? (Object.values(prev.tables).find(
 					(table) =>
 						table.accessor === diff.table.accessor &&
 						table.sqlName === diff.renameFromSqlName,
-				)
+				) ??
+				Object.values(prev.tables).find(
+					(table) => table.sqlName === diff.renameFromSqlName,
+				))
 			: Object.values(prev.tables).find(
 					(table) => table.sqlName === diff.table.sqlName,
 				);
@@ -1667,11 +2083,14 @@ export function planDownSql(
 	prev: Manifest | null,
 	next: Manifest,
 	dialect?: Dialect,
+	renames?: RenameHints,
 ): DownSqlPlan {
 	const resolved = dialect ?? postgresDialect;
 	const target = prev ?? emptyManifest();
-	const diff = diffManifest(next, target, resolved);
-	return resolveMigrationSql(diff, next, target, true, resolved);
+	const inverted = invertRenameHints(renames);
+	const diffOptions = inverted ? { renames: inverted } : undefined;
+	const diff = diffManifest(next, target, resolved, diffOptions);
+	return resolveMigrationSql(diff, next, target, true, resolved, diffOptions);
 }
 
 /** SQL to roll back a forward migration (next → prev). */
@@ -1679,8 +2098,9 @@ export function buildDownSql(
 	prev: Manifest | null,
 	next: Manifest,
 	dialect?: Dialect,
+	renames?: RenameHints,
 ): string[] {
-	const plan = planDownSql(prev, next, dialect);
+	const plan = planDownSql(prev, next, dialect, renames);
 	if (plan.blocked.length > 0) {
 		const details = plan.blocked.map((change) => change.detail).join("; ");
 		throw schemaError(
@@ -1702,6 +2122,7 @@ export function resolveMigrationSql(
 	next: Manifest,
 	acceptDataLoss: boolean,
 	dialect: Dialect = postgresDialect,
+	options?: DiffManifestOptions,
 ): { sql: string[]; blocked: DestructiveChange[] } {
 	if (acceptDataLoss) {
 		const blocked = diff.destructive.filter((change) =>
@@ -1726,7 +2147,12 @@ export function resolveMigrationSql(
 	}
 
 	const safeDiffs: TableDiff[] = [];
-	for (const tableDiff of diffManifestTables(prev, next, dialect)) {
+	for (const tableDiff of diffManifestTables(
+		prev,
+		next,
+		dialect,
+		options?.renames,
+	)) {
 		const stripped = stripDestructiveFromDiff(tableDiff, dialect);
 		if (stripped) {
 			safeDiffs.push(stripped);

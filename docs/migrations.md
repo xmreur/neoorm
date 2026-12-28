@@ -43,7 +43,22 @@ When migration is blocked, the CLI explains why. Re-run with `--accept-data-loss
 neoorm generate --name add_users --accept-data-loss
 ```
 
-Appending a native enum value is ordinary DDL: `ALTER TYPE … ADD VALUE` on PostgreSQL, and `MODIFY … ENUM(...)` on MySQL and MariaDB. Removing or reordering values stays blocked after `--accept-data-loss`, and so do primary key changes (`primaryKey()` or a `.primary()` toggle), unsafe column type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL`. Generate writes no SQL for those and leaves `snapshot.json` unchanged. Dropping the last use of a PostgreSQL enum emits `DROP TYPE` after the column or table that used it is dropped. A default makes the new column safe on existing rows. `SET NOT NULL` needs a hand-written migration that updates existing nulls first. Renaming a table's SQL name while keeping its accessor emits `ALTER TABLE … RENAME TO` and keeps the rows. It is not a drop. Indexes keep their shape and are renamed with the table (`posts_title_idx` becomes `articles_title_idx`), so a later drop uses the name that exists in the database. SQLite has no `RENAME INDEX`, so that rename is a drop of the old name and a create of the new one. Changing `datasource.schema` moves the tables and existing enum types into the new schema instead of leaving them in `public`. Index and enum statements in a non-public schema are schema-qualified.
+Appending a native enum value is ordinary DDL: `ALTER TYPE … ADD VALUE` on PostgreSQL, and `MODIFY … ENUM(...)` on MySQL and MariaDB. Removing or reordering values stays blocked after `--accept-data-loss`, and so do primary key changes (`primaryKey()` or a `.primary()` toggle), unsafe column type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL`. Generate writes no SQL for those and leaves `snapshot.json` unchanged. Dropping the last use of a PostgreSQL enum emits `DROP TYPE` after the column or table that used it is dropped. A default makes the new column safe on existing rows. `SET NOT NULL` needs a hand-written migration that updates existing nulls first.
+
+### Renaming tables and columns
+
+Renaming a table's SQL name while keeping its accessor (or changing a column's `.map()` name while keeping its TS property name) automatically emits `ALTER TABLE … RENAME TO` / `ALTER TABLE … RENAME COLUMN` and keeps all rows.
+
+When both the TypeScript name and SQL name change (e.g., renaming `posts` → `articles` or `bio` → `about`), `neoorm generate`, `neoorm migrate dev`, and `neoorm db push` prompt interactively on a TTY to confirm whether each added table or column is a rename or a new creation. For CI, scripts, or `neoorm migrate diff`, pass `--rename` (repeatable):
+
+```bash
+neoorm generate --name rename_posts --rename posts=articles --rename articles.bio=about
+neoorm migrate diff --rename posts=articles
+```
+
+Confirmed renames emit `ALTER TABLE … RENAME TO` and `ALTER TABLE … RENAME COLUMN` (or `CHANGE COLUMN` on MySQL/MariaDB), preserve foreign keys and primary keys, rename auto-named indexes (`posts_title_idx` → `articles_title_idx`; SQLite drops and recreates the index), and generate reversible `down.sql`. Without interactive confirmation or `--rename`, unmatched drops and adds default to `DROP` + `CREATE`/`ADD` (guarded by `--accept-data-loss`).
+
+Changing `datasource.schema` moves the tables and existing enum types into the new schema instead of leaving them in `public`. Index and enum statements in a non-public schema are schema-qualified.
 
 To inspect the SQL before naming the migration, preview it first (read-only, needs no `--name`):
 

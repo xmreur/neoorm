@@ -280,6 +280,29 @@ export type ManifestDiff = {
 	destructive: DestructiveChange[];
 };
 
+export type RenameHints = {
+	/** Old table SQL name → new table SQL name (e.g. `{ posts: "articles" }`). */
+	tables?: Record<string, string>;
+	/** New table SQL name → `{ oldColSqlName: newColSqlName }`. */
+	columns?: Record<string, Record<string, string>>;
+};
+
+export type DiffManifestOptions = {
+	renames?: RenameHints;
+};
+
+export type TableRenameCandidates = {
+	dropped: ManifestTable[];
+	added: ManifestTable[];
+};
+
+export type ColumnRenameCandidateGroup = {
+	tableSqlName: string;
+	prevTableSqlName: string;
+	dropped: ManifestColumn[];
+	added: ManifestColumn[];
+};
+
 export type CreateTableOptions = {
 	inlineForeignKeys?: boolean;
 	manifest?: Manifest;

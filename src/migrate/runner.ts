@@ -1295,12 +1295,19 @@ export type DbPushOptions = {
 	acceptDataLoss?: boolean;
 	schema?: string;
 	schemaPath?: string;
+	renames?: import("../dialect/types.js").RenameHints;
+	promptRenames?: (
+		prev: Manifest,
+		next: Manifest,
+		initial?: import("../dialect/types.js").RenameHints,
+	) => Promise<import("../dialect/types.js").RenameHints | undefined>;
 };
 
 export type PushCurrentSchemaOptions = CompileSchemaOptions & {
 	schemaPath: string;
 	outDir: string;
 	acceptDataLoss?: boolean;
+	promptRenames?: DbPushOptions["promptRenames"];
 };
 
 type DestructiveChange = import("../dialect/types.js").DestructiveChange;
@@ -1319,13 +1326,27 @@ export async function dbPush(
 		options.schema,
 	);
 
-	const manifestDiff = diffManifest(live, qualifiedTarget, dialect);
+	let renames = options.renames;
+	if (options.promptRenames) {
+		renames =
+			(await options.promptRenames(live, qualifiedTarget, renames)) ??
+			renames;
+	}
+
+	const diffOptions = renames ? { renames } : undefined;
+	const manifestDiff = diffManifest(
+		live,
+		qualifiedTarget,
+		dialect,
+		diffOptions,
+	);
 	const { sql, blocked } = resolveMigrationSql(
 		manifestDiff,
 		live,
 		qualifiedTarget,
 		options.acceptDataLoss ?? false,
 		dialect,
+		diffOptions,
 	);
 
 	await applySql(
@@ -1354,7 +1375,13 @@ export async function pushCurrentSchema(
 	dialect: Dialect,
 	options: PushCurrentSchemaOptions,
 ): Promise<DbPushResult & { warnings: string[] }> {
-	const { schemaPath, outDir, acceptDataLoss, ...compileOptions } = options;
+	const {
+		schemaPath,
+		outDir,
+		acceptDataLoss,
+		promptRenames,
+		...compileOptions
+	} = options;
 	const { manifest, warnings } = await compileSchemaToManifest(
 		schemaPath,
 		compileOptions,
@@ -1362,6 +1389,8 @@ export async function pushCurrentSchema(
 	const result = await dbPush(client, dialect, manifest, {
 		...(acceptDataLoss ? { acceptDataLoss: true } : {}),
 		...(compileOptions.schema ? { schema: compileOptions.schema } : {}),
+		...(compileOptions.renames ? { renames: compileOptions.renames } : {}),
+		...(promptRenames ? { promptRenames } : {}),
 		schemaPath,
 	});
 	if (result.destructiveBlocked.length === 0) {

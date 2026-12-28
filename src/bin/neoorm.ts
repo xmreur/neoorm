@@ -15,6 +15,7 @@ import {
 	readSnapshot,
 	slugifyMigrationName,
 } from "../codegen/generate.js";
+import { parseRenameFlags, promptRenames } from "../codegen/rename-prompt.js";
 import { loadConfig } from "../config.js";
 import {
 	type InitProvider,
@@ -27,7 +28,7 @@ import {
 import { postgresDialect } from "../dialect/postgres.js";
 import { dialectForProvider } from "../dialect/resolve.js";
 import { sqliteDialect } from "../dialect/sqlite.js";
-import type { Dialect } from "../dialect/types.js";
+import type { Dialect, RenameHints } from "../dialect/types.js";
 import { printInitComplete, resolveInitOptions } from "../init/prompt.js";
 import { formatInitNextSteps, runInit } from "../init/scaffold.js";
 import {
@@ -125,14 +126,23 @@ const program = new Command();
 program.name("neoorm").description("NeoOrm CLI").version(packageJson.version);
 program.enablePositionalOptions();
 
+function collectRenameOption(value: string, previous: string[]): string[] {
+	return [...previous, value];
+}
+
 async function runDbPush(
 	config: Awaited<ReturnType<typeof loadConfig>>,
-	options: { acceptDataLoss?: boolean },
+	options: {
+		acceptDataLoss?: boolean;
+		rename?: string[];
+		interactive?: boolean;
+	},
 ): Promise<void> {
 	const cwd = process.cwd();
 	const dbSchema = isPostgresProvider(config.datasource.provider)
 		? config.datasource.schema
 		: undefined;
+	const renames = parseRenameFlags(options.rename);
 	const { client, dialect, close } = connectDb(config);
 
 	try {
@@ -143,6 +153,8 @@ async function runDbPush(
 				schemaPath,
 				outDir,
 				...(options.acceptDataLoss ? { acceptDataLoss: true } : {}),
+				...(renames ? { renames } : {}),
+				...(options.interactive ? { promptRenames } : {}),
 				...(config.datasource.enum
 					? { enumMode: config.datasource.enum }
 					: {}),
@@ -206,10 +218,26 @@ function registerDbPushPull(cmd: Command): void {
 			"--accept-data-loss",
 			"Apply destructive schema changes when pushing to the database",
 		)
-		.action(async (opts: { acceptDataLoss?: boolean }) => {
-			const config = await loadConfig(process.cwd());
-			await runDbPush(config, opts);
-		});
+		.option(
+			"--rename <mapping>",
+			"Declare a table or column rename (old=new or table.old_col=new_col). Repeatable.",
+			collectRenameOption,
+			[],
+		)
+		.action(
+			async (opts: { acceptDataLoss?: boolean; rename?: string[] }) => {
+				try {
+					const interactive = Boolean(
+						process.stdin.isTTY && process.stdout.isTTY,
+					);
+					const config = await loadConfig(process.cwd());
+					await runDbPush(config, { ...opts, interactive });
+				} catch (err) {
+					printCliError(err);
+					process.exit(1);
+				}
+			},
+		);
 
 	cmd.command("pull")
 		.description("Introspect the database and write a schema file")
@@ -226,12 +254,17 @@ function registerDbPushPull(cmd: Command): void {
 
 function generateOptionsFromConfig(
 	config: Awaited<ReturnType<typeof loadConfig>>,
-	options: { acceptDataLoss?: boolean; name?: string },
+	options: {
+		acceptDataLoss?: boolean;
+		name?: string;
+		renames?: RenameHints;
+	},
 	dbSchema: string | undefined,
 ) {
 	return {
 		...(options.acceptDataLoss ? { acceptDataLoss: true } : {}),
 		...(options.name ? { name: options.name } : {}),
+		...(options.renames ? { renames: options.renames } : {}),
 		...(config.datasource.enum ? { enumMode: config.datasource.enum } : {}),
 		...(config.datasource.provider
 			? { provider: config.datasource.provider }
@@ -294,6 +327,7 @@ async function promptMigrationName(): Promise<string> {
 async function runGenerateCommand(options: {
 	acceptDataLoss?: boolean;
 	name?: string;
+	renames?: RenameHints;
 }): Promise<void> {
 	const cwd = process.cwd();
 	const config = await loadConfig(cwd);
@@ -446,34 +480,67 @@ program
 		"-n, --name <name>",
 		"Migration name (e.g. --name add_users). Only needed when a migration is created; prompts on a TTY at that point, errors in CI.",
 	)
-	.action(async (options: { acceptDataLoss?: boolean; name?: string }) => {
-		try {
-			const interactive = Boolean(
-				process.stdin.isTTY && process.stdout.isTTY,
-			);
-			const explicit = validateExplicitMigrationName(options.name);
+	.option(
+		"--rename <mapping>",
+		"Declare a table or column rename (old=new or table.old_col=new_col). Repeatable.",
+		collectRenameOption,
+		[],
+	)
+	.action(
+		async (options: {
+			acceptDataLoss?: boolean;
+			name?: string;
+			rename?: string[];
+		}) => {
 			try {
-				await runGenerateCommand({
-					...options,
-					...(explicit ? { name: explicit } : {}),
-				});
-			} catch (err) {
-				if (
-					!explicit &&
-					interactive &&
-					isMissingMigrationNameError(err)
-				) {
-					const name = await promptMigrationName();
-					await runGenerateCommand({ ...options, name });
-					return;
+				const interactive = Boolean(
+					process.stdin.isTTY && process.stdout.isTTY,
+				);
+				const explicit = validateExplicitMigrationName(options.name);
+				let renames = parseRenameFlags(options.rename);
+				if (interactive) {
+					const cwd = process.cwd();
+					const config = await loadConfig(cwd);
+					const schemaPath = resolve(cwd, config.schema);
+					const outDir = resolve(cwd, config.out);
+					const prev = await readSnapshot(outDir);
+					if (prev) {
+						const { manifest } = await compileSchemaToManifest(
+							schemaPath,
+							generateOptionsFromConfig(
+								config,
+								{},
+								config.datasource.schema,
+							),
+						);
+						renames = await promptRenames(prev, manifest, renames);
+					}
 				}
-				throw err;
+				const runOptions = {
+					...(options.acceptDataLoss ? { acceptDataLoss: true } : {}),
+					...(explicit ? { name: explicit } : {}),
+					...(renames ? { renames } : {}),
+				};
+				try {
+					await runGenerateCommand(runOptions);
+				} catch (err) {
+					if (
+						!explicit &&
+						interactive &&
+						isMissingMigrationNameError(err)
+					) {
+						const name = await promptMigrationName();
+						await runGenerateCommand({ ...runOptions, name });
+						return;
+					}
+					throw err;
+				}
+			} catch (err) {
+				printCliError(err);
+				process.exit(1);
 			}
-		} catch (err) {
-			printCliError(err);
-			process.exit(1);
-		}
-	});
+		},
+	);
 
 program
 	.command("validate")
@@ -512,6 +579,12 @@ program
 		"-n, --name <name>",
 		"Migration name for dev (e.g. --name add_users). Only needed when dev creates a migration; prompts on a TTY at that point.",
 	)
+	.option(
+		"--rename <mapping>",
+		"Declare a table or column rename (old=new or table.old_col=new_col). Repeatable.",
+		collectRenameOption,
+		[],
+	)
 	.action(
 		async (
 			subcommand,
@@ -522,14 +595,17 @@ program
 				steps?: string;
 				name?: string;
 				json?: boolean;
+				rename?: string[];
 			},
 		) => {
 			const interactive = Boolean(
 				process.stdin.isTTY && process.stdout.isTTY,
 			);
 			let devMigrationName: string | undefined;
-			if (subcommand === "dev") {
-				try {
+			let explicitRenames: RenameHints | undefined;
+			try {
+				explicitRenames = parseRenameFlags(options.rename);
+				if (subcommand === "dev") {
 					// Validate an explicit flag now (fail fast on invalid),
 					// but never prompt here: pending migrations must apply
 					// first, and no-change runs need no name at all. The
@@ -537,10 +613,10 @@ program
 					devMigrationName = validateExplicitMigrationName(
 						options.name,
 					);
-				} catch (err) {
-					printCliError(err);
-					process.exit(1);
 				}
+			} catch (err) {
+				printCliError(err);
+				process.exit(1);
 			}
 			const cwd = process.cwd();
 			const config = await loadConfig(cwd);
@@ -566,6 +642,9 @@ program
 							{
 								...(options.acceptDataLoss
 									? { acceptDataLoss: true }
+									: {}),
+								...(explicitRenames
+									? { renames: explicitRenames }
 									: {}),
 							},
 							dbSchema,
@@ -709,10 +788,15 @@ program
 								...(devMigrationName
 									? { name: devMigrationName }
 									: {}),
+								...(explicitRenames
+									? { renames: explicitRenames }
+									: {}),
 							},
 							dbSchema,
 						),
-						...(interactive ? { promptMigrationName } : {}),
+						...(interactive
+							? { promptMigrationName, promptRenames }
+							: {}),
 						onProgress: (event) => {
 							switch (event.type) {
 								case "pending-reconciled":
