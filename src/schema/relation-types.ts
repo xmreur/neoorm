@@ -857,6 +857,48 @@ export type InferRelationIncludeResult<
 			: never
 	: never;
 
+type OutgoingFkRequiredRelationName<
+	TSchema extends Record<string, TableDef>,
+	C extends ColumnDef,
+	K extends string,
+> =
+	FkMetaOf<C> extends {
+		target: infer TTarget extends string;
+		as: infer As extends string;
+		nullable: false;
+	}
+		? TTarget extends `${infer Acc}.${string}`
+			? Acc extends keyof TSchema & string
+				? IsThroughTable<TSchema[Acc]["_columns"]> extends true
+					? never
+					: FkRelationName<As, K>
+				: never
+			: TTarget extends keyof TSchema & string
+				? IsThroughTable<TSchema[TTarget]["_columns"]> extends true
+					? never
+					: FkRelationName<As, K>
+				: never
+		: never;
+
+type RequiredOneRelationNames<
+	TSchema extends Record<string, TableDef>,
+	TAccessor extends keyof TSchema & string,
+> = {
+	[K in keyof TSchema[TAccessor]["_columns"]]: OutgoingFkRequiredRelationName<
+		TSchema,
+		TSchema[TAccessor]["_columns"][K],
+		K & string
+	>;
+}[keyof TSchema[TAccessor]["_columns"]];
+
+type IncludeHasWhere<T> = T extends { where?: infer Wh }
+	? [Exclude<Wh, undefined>] extends [never]
+		? false
+		: unknown extends Wh
+			? false
+			: true
+	: false;
+
 type IsManyRelation<
 	TSchema extends Record<string, TableDef>,
 	TAccessor extends keyof TSchema & string,
@@ -896,7 +938,11 @@ type InferWithRelations<
 					? never
 					: IsManyRelation<TSchema, TAccessor, R> extends true
 						? Row[]
-						: Row | null
+						: R extends RequiredOneRelationNames<TSchema, TAccessor>
+							? IncludeHasWhere<W[R]> extends false
+								? Row
+								: Row | null
+							: Row | null
 				: never
 			: never;
 };

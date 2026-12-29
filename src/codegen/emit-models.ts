@@ -8,7 +8,11 @@ import {
 	columnTsType,
 	type EnumRegistry,
 } from "./column-ts.js";
-import { effectiveRelations, modelTypeName } from "./manifest-relations.js";
+import {
+	effectiveRelations,
+	isRequiredOneRelation,
+	modelTypeName,
+} from "./manifest-relations.js";
 import { tsPropertyKey, tsStringLiteral } from "./ts-syntax.js";
 
 function emitGeoJsonTypes(manifest: Manifest): string[] {
@@ -115,6 +119,10 @@ function emitRelationLookup(manifest: Manifest, table: ManifestTable): string {
 		.filter((rel) => rel.cardinality === "many")
 		.map((rel) => `  ${tsPropertyKey(rel.name)}: true;`)
 		.join("\n");
+	const requiredFields = relations
+		.filter((rel) => isRequiredOneRelation(table, rel))
+		.map((rel) => `  ${tsPropertyKey(rel.name)}: true;`)
+		.join("\n");
 	return [
 		`interface ${baseName}RelationRow {`,
 		rowFields,
@@ -122,13 +130,16 @@ function emitRelationLookup(manifest: Manifest, table: ManifestTable): string {
 		`interface ${baseName}RelationMany {`,
 		manyFields,
 		`}`,
+		`interface ${baseName}RelationRequired {`,
+		requiredFields,
+		`}`,
 	].join("\n");
 }
 
 function emitRelationsType(table: ManifestTable): string {
 	const baseName = modelTypeName(table.accessor);
 
-	return `export type ${baseName}Relations<W> = {\n  [K in keyof W as W[K] extends false | undefined ? never : K]: K extends "_count"\n    ? { [Q in keyof NonNullable<W[K]> & string]: number }\n    : K extends keyof ${baseName}RelationRow\n      ? W[K] extends { select: infer S }\n        ? K extends keyof ${baseName}RelationMany\n          ? ApplySelect<${baseName}RelationRow[K], S>[]\n          : ApplySelect<${baseName}RelationRow[K], S> | null\n        : K extends keyof ${baseName}RelationMany\n          ? ${baseName}RelationRow[K][]\n          : ${baseName}RelationRow[K] | null\n      : never\n};`;
+	return `export type ${baseName}Relations<W> = {\n  [K in keyof W as W[K] extends false | undefined ? never : K]: K extends "_count"\n    ? { [Q in keyof NonNullable<W[K]> & string]: number }\n    : K extends keyof ${baseName}RelationRow\n      ? W[K] extends { select: infer S }\n        ? K extends keyof ${baseName}RelationMany\n          ? ApplySelect<${baseName}RelationRow[K], S>[]\n          : K extends keyof ${baseName}RelationRequired\n            ? HasWhere<W[K]> extends false\n              ? ApplySelect<${baseName}RelationRow[K], S>\n              : ApplySelect<${baseName}RelationRow[K], S> | null\n            : ApplySelect<${baseName}RelationRow[K], S> | null\n        : K extends keyof ${baseName}RelationMany\n          ? ${baseName}RelationRow[K][]\n          : K extends keyof ${baseName}RelationRequired\n            ? HasWhere<W[K]> extends false\n              ? ${baseName}RelationRow[K]\n              : ${baseName}RelationRow[K] | null\n            : ${baseName}RelationRow[K] | null\n      : never\n};`;
 }
 
 function emitWithIncludesType(table: ManifestTable): string {
@@ -285,6 +296,14 @@ export function emitModelsTs(
 		">;",
 		"",
 		"type HasKey<T, K extends PropertyKey> = [K] extends [keyof T] ? true : false;",
+		"",
+		"type HasWhere<T> = T extends { where?: infer Wh }",
+		"  ? [Exclude<Wh, undefined>] extends [never]",
+		"    ? false",
+		"    : unknown extends Wh",
+		"      ? false",
+		"      : true",
+		"  : false;",
 		"",
 	];
 

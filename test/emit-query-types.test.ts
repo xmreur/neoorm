@@ -288,6 +288,8 @@ describe("repository signatures", () => {
 		);
 		expect(models).toContain("interface UserRelationRow {");
 		expect(models).toContain("interface UserRelationMany {");
+		expect(models).toContain("interface UserRelationRequired {");
+		expect(models).toContain("interface PostRelationRequired {");
 		expect(models).toContain("export type UserRelations<W>");
 		expect(models).not.toContain("Relations<W extends");
 		expect(models).not.toContain("IncludeRelation<");
@@ -327,8 +329,8 @@ export type StripCapablePayload<
 };
 `;
 
-const CHEAP_PATH_USAGE = `import type { NeoOrmClient } from "./query-types.js";
-import type { Post, User, UserHiddenKeys } from "./models.js";
+const CHEAP_PATH_USAGE = `import type { NeoOrmClient, PostInclude, UserWhere } from "./query-types.js";
+import type { Post, Profile, User, UserHiddenKeys } from "./models.js";
 
 declare const db: NeoOrmClient;
 
@@ -350,6 +352,64 @@ export async function check(): Promise<void> {
   assertType<Post[] | undefined>(withPosts[0]?.posts);
   // @ts-expect-error - profile was not requested
   assertType<undefined>(withPosts[0]?.profile);
+
+  const postWithAuthor = await db.posts.findUnique({
+    where: { id: "post_1" },
+    with: { author: true },
+  });
+  if (postWithAuthor) {
+    assertType<User>(postWithAuthor.author);
+    assertType<string>(postWithAuthor.author.email);
+  }
+
+  const postWithAuthorSelect = await db.posts.findUnique({
+    where: { id: "post_1" },
+    with: { author: { select: { email: true } } },
+  });
+  if (postWithAuthorSelect) {
+    assertType<{ email: string }>(postWithAuthorSelect.author);
+  }
+
+  const postWithFilteredAuthor = await db.posts.findUnique({
+    where: { id: "post_1" },
+    with: { author: { where: { email: "a@b.c" } } },
+  });
+  if (postWithFilteredAuthor) {
+    assertType<User | null>(postWithFilteredAuthor.author);
+    // @ts-expect-error - filtered include can return null
+    assertType<User>(postWithFilteredAuthor.author);
+  }
+
+  const maybeInclude: { where?: UserWhere } = {};
+  const postWithMaybeFilteredAuthor = await db.posts.findUnique({
+    where: { id: "post_1" },
+    with: { author: maybeInclude },
+  });
+  if (postWithMaybeFilteredAuthor) {
+    assertType<User | null>(postWithMaybeFilteredAuthor.author);
+    // @ts-expect-error - optional where can filter out the relation at runtime
+    assertType<User>(postWithMaybeFilteredAuthor.author);
+  }
+
+  const widenedWith: PostInclude = { author: { where: { email: "a@b.c" } } };
+  const postWithWidened = await db.posts.findUnique({
+    where: { id: "post_1" },
+    with: widenedWith,
+  });
+  if (postWithWidened && postWithWidened.author !== undefined) {
+    // @ts-expect-error - widened PostInclude may include a where filter
+    assertType<User>(postWithWidened.author);
+  }
+
+  const userWithProfile = await db.users.findUnique({
+    where: { id: "user_1" },
+    with: { profile: true },
+  });
+  if (userWithProfile) {
+    assertType<Profile | null>(userWithProfile.profile);
+    // @ts-expect-error - inverse 1:1 relation can be null
+    assertType<Profile>(userWithProfile.profile);
+  }
 
   const selected = await db.users.findMany({ select: { email: true } });
   assertType<{ email: string }[]>(selected);

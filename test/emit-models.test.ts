@@ -5,8 +5,11 @@ import {
 	bigint,
 	decimal,
 	defineSchema,
+	fk,
+	foreignKey,
 	id,
 	int,
+	primaryKey,
 	table,
 	text,
 } from "../src/schema/index.js";
@@ -59,5 +62,86 @@ describe("emitModelsTs", () => {
 		expect(models).toContain("price: string | null;");
 		expect(models).not.toContain("200");
 		expect(models).not.toContain("1.50");
+	});
+
+	it("marks only owned NOT NULL to-one relations as required", () => {
+		const schema = defineSchema({
+			users: table({
+				id: id(),
+				email: text().notNull(),
+			}),
+			sessions: table({
+				id: id(),
+				userId: fk("users").notNull(),
+				impersonatorId: fk("users")
+					.as("impersonator")
+					.inverse("impersonatedSessions"),
+			}),
+			profiles: table({
+				userId: fk("users").primary().unique(),
+				bio: text(),
+			}),
+			nodes: table({
+				id: id(),
+				parentId: fk("nodes")
+					.notNull()
+					.unique()
+					.as("parent")
+					.inverse("child"),
+			}),
+			tenants: table(
+				{
+					orgId: text().notNull(),
+					env: text().notNull(),
+				},
+				(t) => [primaryKey(t.orgId, t.env)],
+			),
+			memberships: table(
+				{
+					id: id(),
+					orgId: text().notNull(),
+					env: text().notNull(),
+					fallbackOrgId: text().notNull(),
+					fallbackEnv: text(),
+				},
+				(t) => [
+					foreignKey(t.orgId, t.env)
+						.references("tenants", "orgId", "env")
+						.as("tenant")
+						.inverse("memberships"),
+					foreignKey(t.fallbackOrgId, t.fallbackEnv)
+						.references("tenants", "orgId", "env")
+						.as("fallbackTenant")
+						.inverse("fallbackMemberships"),
+				],
+			),
+		});
+
+		const models = emitModelsTs(schemaToManifest(schema));
+
+		const requiredBlock = (model: string): string =>
+			models.match(
+				new RegExp(
+					`interface ${model}RelationRequired \\{[\\s\\S]*?\\}`,
+				),
+			)?.[0] ?? "";
+
+		// Owned .notNull() FK is required; nullable FK is not.
+		expect(requiredBlock("Session")).toContain("user: true;");
+		expect(requiredBlock("Session")).not.toContain("impersonator: true;");
+
+		// Owned .primary() FK is required; inverse 1:1 on users is not.
+		expect(requiredBlock("Profile")).toContain("user: true;");
+		expect(requiredBlock("User")).not.toContain("profile: true;");
+
+		// Self-referential 1:1: owned `parent` is required, inverse `child` is not.
+		expect(requiredBlock("Node")).toContain("parent: true;");
+		expect(requiredBlock("Node")).not.toContain("child: true;");
+
+		// Composite FKs: required only when every local FK column is NOT NULL.
+		expect(requiredBlock("Membership")).toContain("tenant: true;");
+		expect(requiredBlock("Membership")).not.toContain(
+			"fallbackTenant: true;",
+		);
 	});
 });
