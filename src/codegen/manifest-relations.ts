@@ -87,3 +87,66 @@ export function effectiveRelations(
 
 	return result;
 }
+
+/**
+ * Whether `rel` is an owned to-one FK relation whose local column(s) are all
+ * NOT NULL, so an unfiltered `with` include is guaranteed to resolve to a row.
+ */
+export function isRequiredOneRelation(
+	table: ManifestTable,
+	rel: ManifestRelation,
+): boolean {
+	if (rel.cardinality !== "one") return false;
+
+	const fkSqlColumns = rel.fkSqlColumns;
+	if (fkSqlColumns && fkSqlColumns.length > 0) {
+		const fkTsColumns = rel.fkColumns ?? fkSqlColumns;
+		const matchingFk = table.foreignKeys?.some(
+			(fk) =>
+				fk.targetTable === rel.targetTable &&
+				fk.columns.length === fkSqlColumns.length &&
+				fk.columns.every((col, index) => col === fkSqlColumns[index]),
+		);
+		if (!matchingFk) return false;
+
+		if (rel.targetAccessor === table.accessor) {
+			const relIndex = table.relations.findIndex(
+				(r) => r.name === rel.name,
+			);
+			const ownedTwinBefore = table.relations.some(
+				(other, index) =>
+					index < relIndex &&
+					other.name === rel.inverse &&
+					other.inverse === rel.name &&
+					other.fkSqlColumns?.length === fkSqlColumns.length &&
+					other.fkSqlColumns.every(
+						(col, i) => col === fkSqlColumns[i],
+					),
+			);
+			if (ownedTwinBefore) return false;
+		}
+
+		return fkSqlColumns.every((sqlCol, index) => {
+			const tsCol = fkTsColumns[index];
+			const col = table.columns.find(
+				(c) =>
+					c.sqlName === sqlCol ||
+					(tsCol !== undefined && c.tsName === tsCol),
+			);
+			return col !== undefined && col.nullable === false;
+		});
+	}
+
+	const col = table.columns.find(
+		(c) =>
+			c.kind === "fk" &&
+			(c.tsName === rel.fkColumn || c.sqlName === rel.fkSqlColumn),
+	);
+	if (!col) return false;
+	if (col.fkAs !== undefined) {
+		if (col.fkAs !== rel.name) return false;
+	} else if (col.fkInverse === rel.name) {
+		return false;
+	}
+	return col.nullable === false;
+}
