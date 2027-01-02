@@ -1693,42 +1693,179 @@ describe("resolveMigrationSql", () => {
 		}
 	});
 
-	it("blocks SET NOT NULL even when a default is added in the same alter", () => {
+	it("backfills and allows SET NOT NULL when a default is present", () => {
 		const prev = manifest({
 			users: table("users", "users", [
 				col("id", "id", { kind: "id", primary: true, nullable: false }),
-				col("name", "name", { nullable: true }),
+				col("status", "status", { nullable: true }),
+				col("role", "role", { nullable: true, defaultValue: "user" }),
+				col("verifiedAt", "verified_at", {
+					kind: "timestamp",
+					nullable: true,
+				}),
 			]),
 		});
 		const next = manifest({
 			users: table("users", "users", [
 				col("id", "id", { kind: "id", primary: true, nullable: false }),
-				col("name", "name", { nullable: false, defaultValue: "anon" }),
+				col("status", "status", {
+					nullable: false,
+					defaultValue: "active",
+				}),
+				col("role", "role", { nullable: false, defaultValue: "user" }),
+				col("verifiedAt", "verified_at", {
+					kind: "timestamp",
+					nullable: false,
+					defaultNow: true,
+				}),
+			]),
+		});
+
+		const diff = diffManifest(prev, next);
+		expect(
+			diff.destructive.some((change) => change.kind === "set_not_null"),
+		).toBe(false);
+
+		const updateStatus = diff.sql.indexOf(
+			`UPDATE "users" SET "status" = 'active' WHERE "status" IS NULL;`,
+		);
+		const setStatusNotNull = diff.sql.indexOf(
+			`ALTER TABLE "users" ALTER COLUMN "status" SET NOT NULL;`,
+		);
+		expect(updateStatus).toBeGreaterThanOrEqual(0);
+		expect(setStatusNotNull).toBeGreaterThan(updateStatus);
+
+		const updateRole = diff.sql.indexOf(
+			`UPDATE "users" SET "role" = 'user' WHERE "role" IS NULL;`,
+		);
+		const setRoleNotNull = diff.sql.indexOf(
+			`ALTER TABLE "users" ALTER COLUMN "role" SET NOT NULL;`,
+		);
+		expect(updateRole).toBeGreaterThanOrEqual(0);
+		expect(setRoleNotNull).toBeGreaterThan(updateRole);
+
+		const updateVerified = diff.sql.indexOf(
+			`UPDATE "users" SET "verified_at" = NOW() WHERE "verified_at" IS NULL;`,
+		);
+		const setVerifiedNotNull = diff.sql.indexOf(
+			`ALTER TABLE "users" ALTER COLUMN "verified_at" SET NOT NULL;`,
+		);
+		expect(updateVerified).toBeGreaterThanOrEqual(0);
+		expect(setVerifiedNotNull).toBeGreaterThan(updateVerified);
+
+		const safe = resolveMigrationSql(diff, prev, next, false);
+		expect(safe.blocked).toEqual([]);
+		expect(safe.sql).toEqual(diff.sql);
+
+		// MySQL emits UPDATE before MODIFY COLUMN ... NOT NULL
+		const mysqlDiff = diffManifest(prev, next, mysqlDialect);
+		expect(mysqlDiff.destructive).toEqual([]);
+		const mysqlUpdateStatus = mysqlDiff.sql.indexOf(
+			"UPDATE `users` SET `status` = 'active' WHERE `status` IS NULL;",
+		);
+		const mysqlModifyStatus = mysqlDiff.sql.findIndex(
+			(s) =>
+				s.includes("MODIFY COLUMN `status`") && s.includes("NOT NULL"),
+		);
+		expect(mysqlUpdateStatus).toBeGreaterThanOrEqual(0);
+		expect(mysqlModifyStatus).toBeGreaterThan(mysqlUpdateStatus);
+	});
+
+	it("backfills SET NOT NULL with a default during SQLite table rebuild", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("status", "status", { nullable: true }),
+				col("role", "role", { nullable: true }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("status", "status", {
+					nullable: false,
+					defaultValue: "active",
+				}),
+				col("role", "role", { nullable: false, defaultValue: "user" }),
+			]),
+		});
+
+		const diff = diffManifest(prev, next, sqliteDialect);
+		expect(diff.destructive).toEqual([]);
+		const insertSql = diff.sql.find((s) =>
+			s.startsWith('INSERT INTO "__neoorm_users_new"'),
+		);
+		expect(insertSql).toContain(`COALESCE("status", 'active')`);
+		expect(insertSql).toContain(`COALESCE("role", 'user')`);
+
+		const db = new DatabaseSync(":memory:");
+		for (const sql of diffManifest(null, prev, sqliteDialect).sql) {
+			db.exec(sql);
+		}
+		db.exec(
+			`INSERT INTO "users" ("id", "status", "role") VALUES ('u1', NULL, NULL), ('u2', 'suspended', 'admin');`,
+		);
+		for (const sql of diff.sql) {
+			db.exec(sql);
+		}
+		const rows = db
+			.prepare(`SELECT "id", "status", "role" FROM "users" ORDER BY "id"`)
+			.all();
+		expect(rows).toEqual([
+			{ id: "u1", status: "active", role: "user" },
+			{ id: "u2", status: "suspended", role: "admin" },
+		]);
+		expect(() =>
+			db.exec(
+				`INSERT INTO "users" ("id", "status", "role") VALUES ('u3', NULL, 'user');`,
+			),
+		).toThrow();
+		db.close();
+	});
+
+	it("blocks SET NOT NULL without a default and reports each column once", () => {
+		const prev = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("status", "status", { nullable: true }),
+				col("role", "role", { nullable: true }),
+			]),
+		});
+		const next = manifest({
+			users: table("users", "users", [
+				col("id", "id", { kind: "id", primary: true, nullable: false }),
+				col("status", "status", { nullable: false }),
+				col("role", "role", { nullable: false }),
 			]),
 		});
 
 		const diff = diffManifest(prev, next);
 		expect(diff.sql.some((s) => s.includes("SET NOT NULL"))).toBe(true);
 		expect(
-			diff.destructive.some((change) => change.kind === "set_not_null"),
-		).toBe(true);
+			diff.destructive.filter((change) => change.kind === "set_not_null"),
+		).toHaveLength(2);
+		const warnings = formatDestructiveWarnings(diff.destructive);
+		expect(warnings).toHaveLength(2);
+		expect(warnings[0]).toContain('"users"."status"');
+		expect(warnings[1]).toContain('"users"."role"');
 
-		const safe = resolveMigrationSql(diff, prev, next, false);
-		expect(safe.sql.some((s) => s.includes("SET NOT NULL"))).toBe(false);
-		expect(safe.sql.some((s) => s.includes("SET DEFAULT 'anon'"))).toBe(
-			true,
-		);
-		expect(
-			safe.blocked.some((change) => change.kind === "set_not_null"),
-		).toBe(true);
+		for (const accept of [false, true]) {
+			const resolved = resolveMigrationSql(diff, prev, next, accept);
+			expect(resolved.sql.some((s) => s.includes("SET NOT NULL"))).toBe(
+				false,
+			);
+			expect(
+				resolved.blocked.some(
+					(change) => change.kind === "set_not_null",
+				),
+			).toBe(true);
+		}
 
-		const accepted = resolveMigrationSql(diff, prev, next, true);
-		expect(accepted.sql.some((s) => s.includes("SET NOT NULL"))).toBe(
-			false,
+		// SQLite deduplicates the table-rebuild warning
+		const sqliteDiff = diffManifest(prev, next, sqliteDialect);
+		expect(formatDestructiveWarnings(sqliteDiff.destructive)).toHaveLength(
+			1,
 		);
-		expect(
-			accepted.blocked.some((change) => change.kind === "set_not_null"),
-		).toBe(true);
 	});
 
 	it("strips a SQLite rebuild that would copy nulls into a NOT NULL column", () => {

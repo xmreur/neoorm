@@ -18,6 +18,7 @@ import {
 	formatIndexKeyList,
 	isSolePrimaryKeyColumn,
 	quoteIdentifier as q,
+	resolveNotNullBackfillColumn,
 	tableRef,
 } from "./shared.js";
 import type {
@@ -241,18 +242,34 @@ function emitAddTableForeignKey(
 function rebuildColumnCopyNames(diff: TableDiff): Array<{
 	newName: string;
 	oldName: string;
+	backfillSql: string | null;
 }> {
 	const addCols = new Set(diff.addColumns?.map((col) => col.sqlName) ?? []);
 	const renames = new Map(
 		(diff.renameColumns ?? []).map((rename) => [rename.to, rename.from]),
 	);
-	const copyCols: Array<{ newName: string; oldName: string }> = [];
+	const altersByName = new Map(
+		(diff.alterColumns ?? []).map((alter) => [alter.sqlName, alter]),
+	);
+	const copyCols: Array<{
+		newName: string;
+		oldName: string;
+		backfillSql: string | null;
+	}> = [];
 	for (const col of diff.table.columns) {
 		if (addCols.has(col.sqlName)) continue;
 		if (col.generatedExpression) continue;
+		const alter = altersByName.get(col.sqlName);
+		const backfillCol = alter
+			? resolveNotNullBackfillColumn(alter, diff.table)
+			: null;
+		const backfillSql = backfillCol
+			? formatDefaultValue(backfillCol, sqliteDialect)
+			: null;
 		copyCols.push({
 			newName: col.sqlName,
 			oldName: renames.get(col.sqlName) ?? col.sqlName,
+			backfillSql,
 		});
 	}
 	return copyCols;
@@ -278,7 +295,13 @@ function emitRebuildSql(table: ManifestTable, diff: TableDiff): string[] {
 	const copyCols = rebuildColumnCopyNames(diff);
 	if (copyCols.length > 0) {
 		const insertCols = copyCols.map((col) => q(col.newName)).join(", ");
-		const selectCols = copyCols.map((col) => q(col.oldName)).join(", ");
+		const selectCols = copyCols
+			.map((col) =>
+				col.backfillSql !== null
+					? `COALESCE(${q(col.oldName)}, ${col.backfillSql})`
+					: q(col.oldName),
+			)
+			.join(", ");
 		stmts.push(
 			`INSERT INTO ${q(newTableName)} (${insertCols}) SELECT ${selectCols} FROM ${tableRef(source)};`,
 		);

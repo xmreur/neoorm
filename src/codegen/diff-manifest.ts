@@ -10,7 +10,10 @@ import {
 	resolveUniqueConstraintName,
 } from "../dialect/postgres.js";
 import { isMysqlFamilyDialect } from "../dialect/resolve.js";
-import { manifestIndexKeys } from "../dialect/shared.js";
+import {
+	manifestIndexKeys,
+	resolveNotNullBackfillColumn,
+} from "../dialect/shared.js";
 import type {
 	ColumnAlter,
 	ColumnRenameCandidateGroup,
@@ -74,6 +77,16 @@ function columnNeedsNotNullBackfill(col: ManifestColumn): boolean {
 		return false;
 	}
 	return true;
+}
+
+function alterNeedsNotNullBackfill(
+	alter: ColumnAlter,
+	table: ManifestTable,
+): boolean {
+	return (
+		alter.setNullable === false &&
+		resolveNotNullBackfillColumn(alter, table) === null
+	);
 }
 
 export function isManualDestructiveChange(
@@ -1001,30 +1014,41 @@ function classifyDestructive(
 		}
 	}
 
-	const notNullAlters = (diff.alterColumns ?? []).filter(
-		(alter) => alter.setNullable === false,
+	const notNullAlters = (diff.alterColumns ?? []).filter((alter) =>
+		alterNeedsNotNullBackfill(alter, diff.table),
 	);
 	if (notNullAlters.length > 0) {
-		const column = notNullAlters.map((alter) => alter.sqlName).join(", ");
-		const detail = `Set "${tableName}"."${column}" NOT NULL without an UPDATE of existing nulls`;
-		const statements =
-			dialect.name === "sqlite"
-				? dialect.emitAlterTable(diff.table, diff)
-				: notNullAlters.flatMap((alter) =>
-						dialect.emitAlterTable(diff.table, {
-							table: diff.table,
-							...(manifest ? { manifest } : {}),
-							alterColumns: [alter],
-						}),
-					);
-		for (const sql of statements) {
-			if (dialect.name !== "sqlite" && !enforcesNotNull(sql)) continue;
-			changes.push({
-				kind: "set_not_null",
-				table: tableName,
-				detail,
-				sql,
-			});
+		if (dialect.name === "sqlite") {
+			const column = notNullAlters
+				.map((alter) => alter.sqlName)
+				.join(", ");
+			const detail = `Set "${tableName}"."${column}" NOT NULL without a default`;
+			for (const sql of dialect.emitAlterTable(diff.table, diff)) {
+				changes.push({
+					kind: "set_not_null",
+					table: tableName,
+					detail,
+					sql,
+				});
+			}
+		} else {
+			for (const alter of notNullAlters) {
+				const detail = `Set "${tableName}"."${alter.sqlName}" NOT NULL without a default`;
+				const statements = dialect.emitAlterTable(diff.table, {
+					table: diff.table,
+					...(manifest ? { manifest } : {}),
+					alterColumns: [alter],
+				});
+				for (const sql of statements) {
+					if (!enforcesNotNull(sql)) continue;
+					changes.push({
+						kind: "set_not_null",
+						table: tableName,
+						detail,
+						sql,
+					});
+				}
+			}
 		}
 	}
 
@@ -1057,9 +1081,10 @@ function classifyDestructive(
 
 function alterWithoutSetNotNull(
 	alter: ColumnAlter,
+	table: ManifestTable,
 	dialect: Dialect,
 ): ColumnAlter | null {
-	if (alter.setNullable !== false) return alter;
+	if (!alterNeedsNotNullBackfill(alter, table)) return alter;
 	const next: ColumnAlter = { sqlName: alter.sqlName };
 	if (alter.setType) next.setType = alter.setType;
 	if (alter.fromSqlType !== undefined) next.fromSqlType = alter.fromSqlType;
@@ -1102,12 +1127,12 @@ function safeAlterColumns(
 	// NULL cannot be peeled off of the other alters.
 	if (
 		dialect.name === "sqlite" &&
-		alters.some((alter) => alter.setNullable === false)
+		alters.some((alter) => alterNeedsNotNullBackfill(alter, diff.table))
 	) {
 		return undefined;
 	}
 	const kept = alters.flatMap((alter) => {
-		const next = alterWithoutSetNotNull(alter, dialect);
+		const next = alterWithoutSetNotNull(alter, diff.table, dialect);
 		return next ? [next] : [];
 	});
 	return kept.length > 0 ? kept : undefined;
@@ -2256,32 +2281,50 @@ export function explainNoMigrationSql(
 export function formatDestructiveWarnings(
 	destructive: DestructiveChange[],
 ): string[] {
-	return destructive.map((change) => {
+	const seen = new Set<string>();
+	const warnings: string[] = [];
+	for (const change of destructive) {
+		let warning: string;
 		switch (change.kind) {
 			case "drop_table":
-				return `${change.detail} — this may cause irreversible data loss`;
+				warning = `${change.detail} — this may cause irreversible data loss`;
+				break;
 			case "drop_column":
-				return `${change.detail} — this may cause irreversible data loss`;
+				warning = `${change.detail} — this may cause irreversible data loss`;
+				break;
 			case "alter_column_type":
-				return `${change.detail} — this may fail or truncate existing data`;
+				warning = `${change.detail} — this may fail or truncate existing data`;
+				break;
 			case "alter_column_type_manual":
-				return `${change.detail} — add a manual migration with an explicit USING expression`;
+				warning = `${change.detail} — add a manual migration with an explicit USING expression`;
+				break;
 			case "drop_index":
-				return `${change.detail} — this may affect query performance`;
+				warning = `${change.detail} — this may affect query performance`;
+				break;
 			case "drop_fk":
-				return `${change.detail} — this may affect referential integrity`;
+				warning = `${change.detail} — this may affect referential integrity`;
+				break;
 			case "alter_primary_key":
-				return `${change.detail} — primary key changes require manual migration`;
+				warning = `${change.detail} — primary key changes require manual migration`;
+				break;
 			case "alter_enum_manual":
-				return `${change.detail} — removing or reordering enum values requires a manual migration`;
+				warning = `${change.detail} — removing or reordering enum values requires a manual migration`;
+				break;
 			case "add_column_not_null":
-				return `${change.detail} — add a default, or write a manual migration that backfills existing rows`;
+				warning = `${change.detail} — add a default, or write a manual migration that backfills existing rows`;
+				break;
 			case "set_not_null":
-				return `${change.detail} — write a manual migration that UPDATEs existing nulls before SET NOT NULL`;
+				warning = `${change.detail} — add a default, or write a manual migration that UPDATEs existing nulls before SET NOT NULL`;
+				break;
 			default: {
 				const _exhaustive: never = change.kind;
 				return _exhaustive;
 			}
 		}
-	});
+		if (!seen.has(warning)) {
+			seen.add(warning);
+			warnings.push(warning);
+		}
+	}
+	return warnings;
 }

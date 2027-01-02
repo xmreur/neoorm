@@ -17,6 +17,7 @@ import {
 	indexWithClause,
 	isSolePrimaryKeyColumn,
 	quoteIdentifier as q,
+	resolveNotNullBackfillColumn,
 	tableRef,
 } from "./shared.js";
 import type {
@@ -590,6 +591,15 @@ function emitAlterColumn(
 	}
 
 	if (alter.setNullable !== undefined) {
+		const backfillCol = resolveNotNullBackfillColumn(alter, table);
+		if (backfillCol) {
+			const backfillSql = formatDefaultValue(backfillCol);
+			if (backfillSql !== null) {
+				stmts.push(
+					`UPDATE ${tableName} SET ${colName} = ${backfillSql} WHERE ${colName} IS NULL;`,
+				);
+			}
+		}
 		stmts.push(
 			alter.setNullable
 				? `ALTER TABLE ${tableName} ALTER COLUMN ${colName} DROP NOT NULL;`
