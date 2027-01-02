@@ -16,7 +16,11 @@ import {
 import { storedGeneratedSql } from "./generated-column.js";
 import { joinPlaceholders, positionalPlaceholder } from "./placeholders.js";
 import { resolveIndexSqlName } from "./postgres.js";
-import { formatIndexKeyList, isSolePrimaryKeyColumn } from "./shared.js";
+import {
+	formatIndexKeyList,
+	isSolePrimaryKeyColumn,
+	resolveNotNullBackfillColumn,
+} from "./shared.js";
 import type {
 	ColumnAlter,
 	CreateTableOptions,
@@ -627,6 +631,15 @@ function emitAlterColumn(
 		alter.setNullable !== undefined ||
 		alter.setGeneratedExpression !== undefined;
 	if (rewritesColumn) {
+		const backfillCol = resolveNotNullBackfillColumn(alter, table);
+		if (backfillCol) {
+			const backfillSql = formatDefaultValue(backfillCol, dialect);
+			if (backfillSql !== null) {
+				stmts.push(
+					`UPDATE ${tableName} SET ${colName} = ${backfillSql} WHERE ${colName} IS NULL;`,
+				);
+			}
+		}
 		const source =
 			alter.setType ??
 			table.columns.find((column) => column.sqlName === alter.sqlName);

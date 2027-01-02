@@ -1,4 +1,5 @@
 import type {
+	ColumnAlter,
 	ManifestColumn,
 	ManifestIndex,
 	ManifestIndexKey,
@@ -25,6 +26,28 @@ export function tableRef(table: ManifestTable): string {
 
 export function defaultTableRef(table: ManifestTable): string {
 	return quoteIdentifier(table.sqlName);
+}
+
+/**
+ * When `alter` sets a column `NOT NULL` and the column has a non-null SQL
+ * default, returns the column carrying that default so dialects can backfill
+ * existing `NULL` rows before enforcing `NOT NULL`.
+ */
+export function resolveNotNullBackfillColumn(
+	alter: ColumnAlter,
+	table: ManifestTable,
+): ManifestColumn | null {
+	if (alter.setNullable !== false) return null;
+	const col =
+		alter.setDefault !== undefined
+			? alter.setDefault
+			: table.columns.find((column) => column.sqlName === alter.sqlName);
+	if (!col) return null;
+	if (col.defaultNow) return col;
+	if (col.defaultValue !== undefined && col.defaultValue !== null) {
+		return col;
+	}
+	return null;
 }
 
 /** Column-level `PRIMARY KEY` is valid only for a single-column key. */

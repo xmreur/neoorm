@@ -1865,7 +1865,7 @@ When migration is blocked, the CLI explains why. Re-run with `--accept-data-loss
 neoorm generate --name add_users --accept-data-loss
 ```
 
-Appending a native enum value is ordinary DDL: `ALTER TYPE … ADD VALUE` on PostgreSQL, and `MODIFY … ENUM(...)` on MySQL and MariaDB. Removing or reordering values stays blocked after `--accept-data-loss`, and so do primary key changes (`primaryKey()` or a `.primary()` toggle), unsafe column type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL`. Generate writes no SQL for those and leaves `snapshot.json` unchanged. Dropping the last use of a PostgreSQL enum emits `DROP TYPE` after the column or table that used it is dropped. A default makes the new column safe on existing rows. `SET NOT NULL` needs a hand-written migration that updates existing nulls first.
+Appending a native enum value is ordinary DDL: `ALTER TYPE … ADD VALUE` on PostgreSQL, and `MODIFY … ENUM(...)` on MySQL and MariaDB. Removing or reordering values stays blocked after `--accept-data-loss`, and so do primary key changes (`primaryKey()` or a `.primary()` toggle), unsafe column type changes, and `ADD COLUMN … NOT NULL` or `SET NOT NULL` without a default. Generate writes no SQL for those and leaves `snapshot.json` unchanged. Dropping the last use of a PostgreSQL enum emits `DROP TYPE` after the column or table that used it is dropped. A default makes `ADD COLUMN … NOT NULL` safe on existing rows and lets `SET NOT NULL` backfill existing nulls (`UPDATE … WHERE … IS NULL`, or `COALESCE` in a SQLite table rebuild) before enforcing the constraint. Without a default, `SET NOT NULL` needs a hand-written migration that updates existing nulls first.
 
 ### Renaming tables and columns
 
@@ -1930,7 +1930,7 @@ PostgreSQL reset recreates the schema owned by the connecting role. It does not 
 
 ## Rollback
 
-`down.sql` and `snapshot.before.json` are written when `neoorm generate` or `neoorm migrate dev` creates a migration whose reverse diff is complete. The down SQL is the reverse schema diff (`next → prev`), with destructive changes accepted so rollbacks can drop columns or tables added in the forward migration. If that reverse needs a manual change — adding back a `NOT NULL` column with no default, setting `NOT NULL`, or another change `--accept-data-loss` does not emit — NeoORM writes neither file. `migrate down` then refuses the rollback and leaves `snapshot.json` unchanged.
+`down.sql` and `snapshot.before.json` are written when `neoorm generate` or `neoorm migrate dev` creates a migration whose reverse diff is complete. The down SQL is the reverse schema diff (`next → prev`), with destructive changes accepted so rollbacks can drop columns or tables added in the forward migration. If that reverse needs a manual change — adding back a `NOT NULL` column with no default, setting `NOT NULL` without a default, or another change `--accept-data-loss` does not emit — NeoORM writes neither file. `migrate down` then refuses the rollback and leaves `snapshot.json` unchanged.
 
 ```bash
 neoorm migrate down
@@ -2052,7 +2052,7 @@ neoorm generate [options]
 
 Options:
 - `-n, --name <name>` — migration name (e.g. `--name add_users`). Only needed when a migration is created: prompts on a TTY at that point, errors in CI. Folders are `<timestamp>_<slug>` with the slug capped at 50 chars. No-change runs (client regeneration only) and pending-apply-only `dev` runs never prompt and succeed without `--name`.
-- `--accept-data-loss` — include destructive DDL such as column and table drops. Appending a native enum value is written without this flag. Removing or reordering enum values, primary key changes, unsafe type changes, `ADD COLUMN … NOT NULL` without a default, and `SET NOT NULL` stay blocked and need a default or a manual migration.
+- `--accept-data-loss` — include destructive DDL such as column and table drops. Appending a native enum value is written without this flag. Removing or reordering enum values, primary key changes, unsafe type changes, and `ADD COLUMN … NOT NULL` or `SET NOT NULL` without a default stay blocked and need a default or a manual migration.
 
 ## `neoorm migrate dev`
 
